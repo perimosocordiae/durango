@@ -1,4 +1,6 @@
-use blau_api::{DynSafeGameAPI, GameAPI, PlayerInfo, Result};
+use std::ops::RangeInclusive;
+
+use blau_api::{GameAPI, PlayerInfo, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -137,10 +139,10 @@ impl DurangoAPI {
         };
         Ok(serde_json::to_string(&view)?)
     }
-    fn do_action<F: FnMut(&str, &str)>(
+    fn do_action(
         &mut self,
         action: &PlayerAction,
-        mut notice_cb: F,
+        notice_cb: &mut dyn FnMut(&str, &str),
     ) -> Result<()> {
         // Take the action.
         let mut ignored_idx = None;
@@ -180,20 +182,24 @@ impl DurangoAPI {
             if agent.is_none() { Some(idx) } else { None }
         })
     }
-    fn process_agents<F: FnMut(&str, &str)>(
+    fn process_agents(
         &mut self,
-        mut notice_cb: F,
+        notice_cb: &mut dyn FnMut(&str, &str),
     ) -> Result<()> {
         while !self.game_over
             && let Some(ai) = &self.agents[self.state.curr_player_idx]
         {
             let action = ai.choose_action(&self.state, &mut rand::rng());
-            self.do_action(&action, &mut notice_cb)?;
+            self.do_action(&action, notice_cb)?;
         }
         Ok(())
     }
 }
 impl GameAPI for DurangoAPI {
+    fn player_count_range() -> RangeInclusive<usize> {
+        2..=4
+    }
+
     fn init(players: &[PlayerInfo], params: Option<&str>) -> Result<Self> {
         let params: GameParams = match params {
             Some(p) => serde_json::from_str(p)?,
@@ -205,15 +211,8 @@ impl GameAPI for DurangoAPI {
         let state =
             GameState::new(players.len(), &params.named_layout, &mut rng)?;
         let player_ids = players.iter().map(|p| p.id.clone()).collect();
-        // API level to agent difficulty mapping:
-        // 0 => GreedyAgent
-        // 1 => StaticDistanceTurnPlanner(1)
-        // 2 => DynamicCostTurnPlanner
-        const AI_LVL_MAPPING: &[usize] = &[1, 3, 5];
-        let agents = players
-            .iter()
-            .map(|p| p.level.map(|i| create_agent(AI_LVL_MAPPING[i as usize])))
-            .collect();
+        let agents =
+            players.iter().map(|p| p.level.map(create_agent)).collect();
         let history = state
             .player_positions()
             .into_iter()
@@ -229,7 +228,7 @@ impl GameAPI for DurangoAPI {
         })
     }
 
-    fn restore(player_info: &[PlayerInfo], final_state: &str) -> Result<Self> {
+    fn restore(player_ids: &[String], final_state: &str) -> Result<Self> {
         let fs: FinalState = serde_json::from_str(final_state)?;
         let players = fs
             .players
@@ -240,7 +239,7 @@ impl GameAPI for DurangoAPI {
             .collect();
         Ok(Self {
             state: GameState::from_parts(fs.map, players, fs.round_idx),
-            player_ids: player_info.iter().map(|p| p.id.clone()).collect(),
+            player_ids: player_ids.to_vec(),
             agents: vec![],
             history: fs.history,
             game_over: true,
@@ -248,10 +247,10 @@ impl GameAPI for DurangoAPI {
         })
     }
 
-    fn start<F: FnMut(&str, &str)>(
+    fn start(
         &mut self,
         game_id: i64,
-        mut notice_cb: F,
+        notice_cb: &mut dyn FnMut(&str, &str),
     ) -> Result<()> {
         let msg = format!(r#"{{"action": "start", "game_id": {game_id}}}"#);
         for idx in self.human_player_idxs() {
@@ -262,23 +261,21 @@ impl GameAPI for DurangoAPI {
         Ok(())
     }
 
-    fn process_action<F: FnMut(&str, &str)>(
+    fn process_action(
         &mut self,
         action: &str,
-        mut notice_cb: F,
+        notice_cb: &mut dyn FnMut(&str, &str),
     ) -> Result<()> {
         if self.game_over {
             return Err("Game is over".into());
         }
         let action: PlayerAction = serde_json::from_str(action)?;
-        self.do_action(&action, &mut notice_cb)?;
+        self.do_action(&action, notice_cb)?;
         // Advance to wait for the next player action.
-        self.process_agents(&mut notice_cb)?;
+        self.process_agents(notice_cb)?;
         Ok(())
     }
-}
 
-impl DynSafeGameAPI for DurangoAPI {
     fn is_game_over(&self) -> bool {
         self.game_over
     }
@@ -337,13 +334,10 @@ impl DynSafeGameAPI for DurangoAPI {
 
 #[test]
 fn exercise_api() {
-    let players = vec![
-        PlayerInfo::human("foo".into()),
-        PlayerInfo::ai("bot".into(), 0),
-    ];
+    let players = vec![PlayerInfo::human("foo"), PlayerInfo::ai("bot", 0, 5)];
     let mut game: DurangoAPI =
         GameAPI::init(&players, Some(r#"{"named_layout": "first"}"#)).unwrap();
-    game.start(1234, |id, msg| {
+    game.start(1234, &mut |id, msg| {
         assert_eq!(id, "foo");
         assert_eq!(msg, "{\"action\": \"start\", \"game_id\": 1234}");
     })
@@ -353,7 +347,7 @@ fn exercise_api() {
     assert!(view_json.starts_with("{"));
 
     let mut num_notices = 0;
-    game.process_action("\"FinishTurn\"", |id, msg| {
+    game.process_action("\"FinishTurn\"", &mut |id, msg| {
         assert_eq!(id, "foo");
         assert!(msg.starts_with("{"));
         num_notices += 1;
@@ -369,14 +363,12 @@ fn exercise_api() {
 
 #[test]
 fn self_play() {
-    let players = vec![
-        PlayerInfo::ai("bot1".into(), 0),
-        PlayerInfo::ai("bot2".into(), 0),
-    ];
+    let players =
+        vec![PlayerInfo::ai("bot1", 0, 5), PlayerInfo::ai("bot2", 0, 5)];
     let mut game: DurangoAPI =
         GameAPI::init(&players, Some(r#"{"named_layout": "easy1"}"#)).unwrap();
     // Run until game over
-    game.start(1234, |_, _| {}).unwrap();
+    game.start(1234, &mut |_, _| {}).unwrap();
     assert!(game.is_game_over());
     // Check that the history matches the final positions
     let final_positions = game.state.player_positions();
@@ -390,7 +382,9 @@ fn self_play() {
     println!("Final state: {}", final_state);
     assert!(final_state.starts_with("{"));
     // Check that we can restore from the final state
+    let player_ids: Vec<String> =
+        players.iter().map(|p| p.id.clone()).collect();
     let restored_game: DurangoAPI =
-        GameAPI::restore(&players, &final_state).unwrap();
+        GameAPI::restore(&player_ids, &final_state).unwrap();
     assert_eq!(restored_game.state.player_positions(), final_positions);
 }

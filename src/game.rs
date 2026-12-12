@@ -111,7 +111,7 @@ impl GameState {
         num_players: usize,
         preset: &str,
         rng: &mut dyn rand::RngCore,
-    ) -> Result<Self, Box<dyn std::error::Error>> {
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         if !(2..=4).contains(&num_players) {
             return Err(
                 format!("Invalid number of players: {num_players}").into()

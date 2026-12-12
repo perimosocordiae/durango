@@ -138,7 +138,7 @@ fn dump_svg(map: &HexMap, graph: &HexGraph, size: f32) {
     println!("</svg>");
 }
 
-fn render(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
+fn render(args: &Args) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let map = match &args.preset {
         Some(name) => HexMap::create_named(&name),
         None => {

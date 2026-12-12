@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 pub fn load_from_csv<T: for<'de> Deserialize<'de>>(
     data: &str,
-) -> Result<Vec<T>, Box<dyn std::error::Error>> {
+) -> Result<Vec<T>, Box<dyn std::error::Error + Send + Sync>> {
     let mut rdr = csv::ReaderBuilder::new()
         .flexible(true)
         .from_reader(data.as_bytes());
@@ -286,7 +286,7 @@ impl LayoutInfo {
 
 fn load_board(
     board: char,
-) -> Result<Vec<SavedNode>, Box<dyn std::error::Error>> {
+) -> Result<Vec<SavedNode>, Box<dyn std::error::Error + Send + Sync>> {
     match board {
         'A' => load_from_csv::<SavedNode>(include_str!("../boards/A.csv")),
         'B' => load_from_csv::<SavedNode>(include_str!("../boards/B.csv")),
@@ -314,7 +314,7 @@ fn load_board(
 
 fn load_layout(
     name: &str,
-) -> Result<Vec<LayoutInfo>, Box<dyn std::error::Error>> {
+) -> Result<Vec<LayoutInfo>, Box<dyn std::error::Error + Send + Sync>> {
     match name {
         "first" => {
             load_from_csv::<LayoutInfo>(include_str!("../layouts/first.csv"))
@@ -355,7 +355,7 @@ impl HexMap {
     /// Create a custom map from a layout description.
     pub fn create_custom(
         layout: &[LayoutInfo],
-    ) -> Result<Self, Box<dyn std::error::Error>> {
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         if layout.is_empty() {
             return Err("Cannot create map with an empty layout".into());
         }
@@ -403,7 +403,7 @@ impl HexMap {
     /// Create a map from a named layout.
     pub fn create_named(
         name: &str,
-    ) -> Result<Self, Box<dyn std::error::Error>> {
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let layout = load_layout(name)?;
         Self::create_custom(&layout)
     }
