@@ -50,18 +50,11 @@ impl Agent for GreedyAgent {
 
         // Trash any starter cards, if we have trashes available, and if it's
         // not going to leave us with too few cards.
-        if can_safely_trash(me) {
-            let idxs = me
-                .hand
-                .iter()
-                .enumerate()
-                .filter_map(|(i, c)| {
-                    if c.movement.iter().sum::<u8>() == 1 {
-                        Some(i)
-                    } else {
-                        None
-                    }
-                })
+        let safe_trashes = safe_trash_indices(me);
+        if !safe_trashes.is_empty() {
+            let idxs = safe_trashes
+                .into_iter()
+                .filter(|&i| me.hand[i].movement.iter().sum::<u8>() == 1)
                 .take(me.trashes)
                 .collect::<Vec<_>>();
             if !idxs.is_empty() {
@@ -77,7 +70,14 @@ impl Agent for GreedyAgent {
             .graph
             .neighbor_indices(my_idx)
             .filter_map(|(nbr_idx, dir)| {
-                best_move_for_node(nbr_idx, dir, game, &me.hand, my_board_idx)
+                best_move_for_node(
+                    my_idx,
+                    nbr_idx,
+                    dir,
+                    game,
+                    &me.hand,
+                    my_board_idx,
+                )
             })
             // Look at all one-card moves.
             .chain(
@@ -122,15 +122,16 @@ impl Agent for GreedyAgent {
                 .map(|c| c.cost)
                 .max()
         {
-            let double_use = if me.hand.iter().any(|c| c.single_use) {
-                me.tokens
-                    .iter()
-                    .position(|t| matches!(t, BonusToken::DoubleUse))
-                    .map(|i| vec![i])
-                    .unwrap_or_else(Vec::new)
-            } else {
-                vec![]
-            };
+            let double_use =
+                if me.hand.iter().any(|c| c.single_use && c.gold_value() > 1) {
+                    me.tokens
+                        .iter()
+                        .position(|t| matches!(t, BonusToken::DoubleUse))
+                        .map(|i| vec![i])
+                        .unwrap_or_else(Vec::new)
+                } else {
+                    vec![]
+                };
             let mut buys: Vec<BuyCardAction> = game
                 .shop
                 .iter()
@@ -185,6 +186,7 @@ impl Agent for GreedyAgent {
 }
 
 fn best_move_for_node(
+    my_idx: usize,
     node_idx: usize,
     dir: HexDirection,
     game: &GameState,
@@ -205,14 +207,14 @@ fn best_move_for_node(
         if barrier.cost > hand.len() as u8 {
             return None;
         }
-        // Pick card indices to discard, ordered by value.
+        // Pick card indices to discard, ordered by value (keep action cards).
         let mut to_discard = hand.iter().enumerate().collect::<Vec<_>>();
         to_discard.sort_unstable_by_key(|(_, card)| {
-            card.movement.iter().max().unwrap()
+            (card.action.is_some(), *card.movement.iter().max().unwrap())
         });
         to_discard.truncate(barrier.cost as usize);
         return Some(MoveCandidate {
-            node_idx,
+            node_idx: my_idx,
             action: MoveAction::multi_card(
                 to_discard.into_iter().map(|(i, _)| i).collect(),
                 dir,
@@ -222,21 +224,27 @@ fn best_move_for_node(
     }
     let mut card_indices: Vec<usize> = match node.terrain {
         Terrain::Swamp => {
-            // Pick card indices to discard, ordered by value.
+            // Pick card indices to discard, ordered by value (keep action cards).
             let mut tmp = hand.iter().enumerate().collect::<Vec<_>>();
             tmp.sort_unstable_by_key(|(_, card)| {
-                card.movement.iter().max().unwrap()
+                (card.action.is_some(), *card.movement.iter().max().unwrap())
             });
             tmp.into_iter().map(|(i, _)| i).collect()
         }
         Terrain::Village => {
-            // Pick card indices to trash, only considering basic movement cards.
-            // TODO: Ideally we'd have a value function that scores each card
-            // in a context-dependent way, but this heuristic is ok for now.
+            // Pick card indices to trash, only considering basic movement cards
+            // and never dropping below 4 total cards.
+            let me = game.curr_player();
+            if me.num_cards() < 4 + node.cost as usize {
+                return None;
+            }
+            let sums = me.sum_movement();
             hand.iter()
                 .enumerate()
                 .filter_map(|(i, card)| {
-                    if card.movement.iter().sum::<u8>() == 1 {
+                    if card.movement.iter().sum::<u8>() == 1
+                        && can_safely_trash_card(card, sums)
+                    {
                         Some(i)
                     } else {
                         None
@@ -269,4 +277,128 @@ fn best_move_for_node(
         action,
         num_barriers: 0,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::{AxialCoord, HexMap, Node};
+    use crate::player::Player;
+
+    #[test]
+    fn test_greedy_prefers_discarding_explorer_over_native_on_swamp() {
+        let rng = &mut rand::rng();
+        let j1 = serde_json::to_string(&Node {
+            terrain: Terrain::Jungle,
+            cost: 1,
+            board_idx: 0,
+        })
+        .unwrap();
+        let s1 = serde_json::to_string(&Node {
+            terrain: Terrain::Swamp,
+            cost: 1,
+            board_idx: 1,
+        })
+        .unwrap();
+        let map: HexMap = serde_json::from_str(&format!(
+            r#"{{"qs":[0,1],"rs":[0,0],"nodes":[{j1},{s1}],"finish_idx":1}}"#
+        ))
+        .unwrap();
+        let native = Card {
+            movement: [0, 0, 0],
+            single_use: false,
+            action: Some(CardAction::FreeMove),
+        };
+        let hand = vec![native, Card::explorer()];
+        let p = Player::new(AxialCoord { q: 0, r: 0 }, rng);
+        let game = GameState::from_parts(map, vec![p], 0);
+        let cand =
+            best_move_for_node(0, 1, HexDirection::East, &game, &hand, 0)
+                .unwrap();
+        // Should discard Explorer (index 1), not Native (index 0).
+        assert_eq!(cand.action.cards, vec![1]);
+    }
+
+    #[test]
+    fn test_greedy_does_not_trash_below_four_cards_on_village() {
+        let j1 = serde_json::to_string(&Node {
+            terrain: Terrain::Jungle,
+            cost: 1,
+            board_idx: 0,
+        })
+        .unwrap();
+        let v1 = serde_json::to_string(&Node {
+            terrain: Terrain::Village,
+            cost: 1,
+            board_idx: 1,
+        })
+        .unwrap();
+        let map: HexMap = serde_json::from_str(&format!(
+            r#"{{"qs":[0,1],"rs":[0,0],"nodes":[{j1},{v1}],"finish_idx":1}}"#
+        ))
+        .unwrap();
+        let mut p =
+            Player::from_parts(AxialCoord { q: 0, r: 0 }, vec![], vec![]);
+        p.hand = vec![
+            Card::explorer(),
+            Card::explorer(),
+            Card::traveler(),
+            Card::sailor(),
+        ];
+        let game = GameState::from_parts(map, vec![p], 0);
+        assert!(
+            best_move_for_node(
+                0,
+                1,
+                HexDirection::East,
+                &game,
+                &game.curr_player().hand,
+                0,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn test_greedy_swamp_barrier_candidate_keeps_current_node_idx() {
+        use crate::data::Barrier;
+        let rng = &mut rand::rng();
+        let j1 = serde_json::to_string(&Node {
+            terrain: Terrain::Jungle,
+            cost: 1,
+            board_idx: 0,
+        })
+        .unwrap();
+        let inv = serde_json::to_string(&Node {
+            terrain: Terrain::Invalid,
+            cost: 99,
+            board_idx: 1,
+        })
+        .unwrap();
+        let map: HexMap = serde_json::from_str(&format!(
+            r#"{{"qs":[0,1],"rs":[0,0],"nodes":[{j1},{inv}],"finish_idx":2}}"#
+        ))
+        .unwrap();
+        let mut p = Player::new(AxialCoord { q: 0, r: 0 }, rng);
+        p.hand = vec![Card::explorer()];
+        let mut game = GameState::from_parts(map, vec![p], 0);
+        game.barriers.push(Barrier {
+            from_board: 0,
+            to_board: 1,
+            terrain: Terrain::Swamp,
+            cost: 1,
+            edges: vec![],
+        });
+        let cand = best_move_for_node(
+            0,
+            1,
+            HexDirection::East,
+            &game,
+            &game.curr_player().hand,
+            0,
+        )
+        .unwrap();
+        // Breaking a barrier leaves the player at their current node (idx 0).
+        assert_eq!(cand.node_idx, 0);
+    }
 }

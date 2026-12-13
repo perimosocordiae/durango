@@ -14,11 +14,34 @@ pub trait Agent {
     ) -> PlayerAction;
 }
 
+pub(super) fn can_safely_trash_card(
+    card: &Card,
+    sum_movement: [u8; 3],
+) -> bool {
+    (0..3).all(|t| sum_movement[t] > card.movement[t])
+}
+
+pub(super) fn safe_trash_indices(me: &Player) -> Vec<usize> {
+    if me.trashes == 0 || me.num_cards() <= 4 {
+        return Vec::new();
+    }
+    let sums = me.sum_movement();
+    me.hand
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| {
+            if can_safely_trash_card(c, sums) {
+                Some(i)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
 pub(super) fn can_safely_trash(me: &Player) -> bool {
-    me.trashes > 0
-        && !me.hand.is_empty()
-        && me.num_cards() > 4
-        && me.sum_movement().into_iter().min().unwrap() > 1
+    !safe_trash_indices(me).is_empty()
 }
 
 pub(super) fn valid_move_actions(game: &GameState) -> Vec<MoveAction> {
@@ -80,7 +103,7 @@ pub(super) fn valid_move_actions(game: &GameState) -> Vec<MoveAction> {
             _ => continue,
         };
         if me.hand.len() < node.cost as usize
-            || (must_trash && me.num_cards() <= 4)
+            || (must_trash && me.num_cards() < 4 + node.cost as usize)
         {
             continue;
         }
@@ -141,12 +164,13 @@ pub(super) fn valid_buy_actions(game: &GameState) -> Vec<BuyCardAction> {
     }
     let hand_size = me.hand.len();
     let cash = me.hand.iter().map(|c| c.gold_value()).sum();
-    // Only use the token if we're using a single-use card to pay.
-    let double_use = if me.hand.iter().any(|c| c.single_use) {
-        double_use
-    } else {
-        vec![]
-    };
+    // Only use the token if we're using a single-use gold card to pay.
+    let double_use =
+        if me.hand.iter().any(|c| c.single_use && c.gold_value() > 1) {
+            double_use
+        } else {
+            vec![]
+        };
     let mut buys: Vec<BuyCardAction> = game
         .shop
         .iter()
@@ -424,15 +448,18 @@ fn all_moves_helper(
         num_barriers: 0,
         tokens: Vec::new(),
     }];
-    // Keep track of visited hexes.
-    let mut visited = vec![false; game.map.num_nodes()];
-    visited[my_idx] = true;
+    // Track best cost to reach each hex, separately for (without ShareHex, with ShareHex).
+    let mut best_cost = vec![[u8::MAX; 2]; game.map.num_nodes()];
+    best_cost[my_idx] = [0, 0];
+    // Track index in `seen` for (node_idx, num_barriers) to replace suboptimal paths.
+    let mut seen_idx: Vec<Option<usize>> = vec![None; game.map.num_nodes()];
     while let Some(elem) = queue.pop_front() {
         if elem.path.len() >= max_move as usize {
             continue;
         }
         let board_idx =
             game.map.node_at_idx(elem.idx).unwrap().board_idx as usize;
+        let mut broken_here: Vec<usize> = Vec::new();
         for (nbr_idx, dir) in game.graph.neighbor_indices(elem.idx) {
             let node = game.map.node_at_idx(nbr_idx).unwrap();
             let nbr_board_idx = node.board_idx as usize;
@@ -441,12 +468,16 @@ fn all_moves_helper(
                 game.barrier_index(board_idx, nbr_board_idx)
                 && !elem.barriers.contains(&barrier_idx)
             {
+                if broken_here.contains(&barrier_idx) {
+                    continue;
+                }
                 let barrier = &game.barriers[barrier_idx];
                 let Some((new_cost, new_tokens)) =
                     move_helper(barrier.terrain, barrier.cost, &elem)
                 else {
                     continue;
                 };
+                broken_here.push(barrier_idx);
                 let mut new_path = elem.path.clone();
                 new_path.push(dir);
                 let mut new_barriers = elem.barriers.clone();
@@ -465,9 +496,6 @@ fn all_moves_helper(
                     tokens: new_tokens,
                 });
             } else {
-                if visited[nbr_idx] {
-                    continue;
-                }
                 let Some((new_cost, mut new_tokens)) =
                     move_helper(node.terrain, node.cost, &elem)
                 else {
@@ -483,14 +511,33 @@ fn all_moves_helper(
                         continue;
                     }
                 }
+                let total_cost: u8 = *new_cost.iter().max().unwrap();
+                let used_share = usize::from(
+                    share_hex_idx.is_some_and(|idx| new_tokens.contains(&idx)),
+                );
+                if total_cost >= best_cost[nbr_idx][used_share] {
+                    continue;
+                }
+                best_cost[nbr_idx][used_share] = total_cost;
+                if used_share == 0 && total_cost < best_cost[nbr_idx][1] {
+                    best_cost[nbr_idx][1] = total_cost;
+                }
                 let mut new_path = elem.path.clone();
                 new_path.push(dir);
-                seen.push(SeenMove {
+                let cand = SeenMove {
                     node_idx: nbr_idx,
                     path: new_path.clone(),
                     num_barriers: elem.barriers.len(),
                     tokens: new_tokens.clone(),
-                });
+                };
+                if let Some(prev_i) = seen_idx[nbr_idx]
+                    && seen[prev_i].num_barriers == cand.num_barriers
+                {
+                    seen[prev_i] = cand;
+                } else {
+                    seen_idx[nbr_idx] = Some(seen.len());
+                    seen.push(cand);
+                }
                 queue.push_back(QueueElem {
                     idx: nbr_idx,
                     path: new_path,
@@ -498,7 +545,6 @@ fn all_moves_helper(
                     barriers: elem.barriers.clone(),
                     tokens: new_tokens,
                 });
-                visited[nbr_idx] = true;
             }
         }
     }
@@ -654,4 +700,55 @@ fn test_breaks_barrier() {
     assert_eq!(seen[0].num_barriers, 0);
     assert_eq!(seen[1].num_barriers, 1);
     assert_eq!(seen[2].num_barriers, 1);
+}
+
+#[test]
+fn test_finds_cheaper_path_to_continue() {
+    use crate::data::{AxialCoord, HexMap, Node};
+    // S(0,0) -> A(1,0, J3) -> B(2,0, J1) costs 4 (2 steps, cannot reach F(2))
+    // S(0,0) -> C(0,1, J1) -> D(1,1, J1) -> B(2,0, J1) -> F(3,0, J2) costs 5!
+    let j1 = serde_json::to_string(&Node {
+        terrain: Terrain::Jungle,
+        cost: 1,
+        board_idx: 0,
+    })
+    .unwrap();
+    let j2 = serde_json::to_string(&Node {
+        terrain: Terrain::Jungle,
+        cost: 2,
+        board_idx: 1,
+    })
+    .unwrap();
+    let j3 = serde_json::to_string(&Node {
+        terrain: Terrain::Jungle,
+        cost: 3,
+        board_idx: 0,
+    })
+    .unwrap();
+    // Sorted by (q, r): (0,0), (0,1), (1,0), (1,1), (2,0), (3,0)
+    let map: HexMap = serde_json::from_str(&format!(
+        r#"{{"qs":[0,0,1,1,2,3],"rs":[0,1,0,1,0,0],"nodes":[{j1},{j1},{j3},{j1},{j1},{j2}],"finish_idx":1}}"#
+    ))
+    .unwrap();
+    let pos = AxialCoord { q: 0, r: 0 };
+    let my_idx = map.node_idx(pos).unwrap();
+    let f_idx = map.node_idx(AxialCoord { q: 3, r: 0 }).unwrap();
+    let players = vec![Player::new(pos, &mut rand::rng())];
+    let game = GameState::from_parts(map, players, 0);
+
+    let seen = all_moves_helper(&[5, 0, 0], &game, my_idx, None);
+    assert!(
+        seen.iter().any(|m| m.node_idx == f_idx),
+        "Expected to reach F(3,0) via cheaper path, seen={seen:?}"
+    );
+}
+
+#[test]
+fn test_can_safely_trash_starter_deck() {
+    use crate::data::AxialCoord;
+    let mut p = Player::new(AxialCoord { q: 0, r: 0 }, &mut rand::rng());
+    p.trashes = 1;
+    // Starter deck has 3 Explorers, 4 Travelers, 1 Sailor (total 8 cards).
+    // Trashing an Explorer or Traveler should be allowed!
+    assert!(can_safely_trash(&p));
 }

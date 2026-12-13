@@ -195,13 +195,18 @@ pub struct Node {
     pub cost: u8,
     pub board_idx: u8,
 }
+impl Node {
+    pub fn is_passable(&self) -> bool {
+        !matches!(self.terrain, Terrain::Invalid | Terrain::Cave)
+    }
+}
 impl Serialize for Node {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: serde::Serializer,
     {
         let terrain = self.terrain.as_u8() as u16;
-        let cost = self.cost as u16;
+        let cost = self.cost.min(0x0F) as u16;
         let board_idx = self.board_idx as u16;
         // Layout: TTTTCCCCBBBBBBBB
         let x: u16 = (terrain << 12) | (cost << 8) | (board_idx);
@@ -484,5 +489,13 @@ mod tests {
         let map2: HexMap = serde_json::from_str(&str).unwrap();
         assert_eq!(map.nodes.len(), map2.nodes.len());
         assert_eq!(map.finish_idx, map2.finish_idx);
+        for ((c1, n1), (c2, n2)) in map.all_nodes().zip(map2.all_nodes()) {
+            assert_eq!(c1, c2);
+            assert_eq!(n1.terrain, n2.terrain);
+            assert_eq!(n1.board_idx, n2.board_idx);
+        }
+        let g1 = crate::graph::HexGraph::new(&map);
+        let g2 = crate::graph::HexGraph::new(&map2);
+        assert_eq!(g1.dists, g2.dists);
     }
 }

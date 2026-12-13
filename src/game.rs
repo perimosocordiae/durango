@@ -89,7 +89,7 @@ pub enum PlayerAction {
 /// Result of performing an action via game.process_action().
 pub enum ActionOutcome {
     Ok,
-    IgnoreMoveIdx(usize),
+    Moved(Vec<AxialCoord>),
     GameOver,
 }
 
@@ -314,13 +314,17 @@ impl GameState {
         match action {
             PlayerAction::BuyCard(buy) => self.handle_buy(buy)?,
             PlayerAction::Move(mv) => {
-                if let Some(idx) = self.handle_move(mv)? {
-                    outcome = ActionOutcome::IgnoreMoveIdx(idx);
-                }
+                let positions = self.handle_move(mv)?;
+                outcome = ActionOutcome::Moved(positions);
             }
             PlayerAction::Draw(draw) => self.handle_draw(draw, rng)?,
             PlayerAction::Trash(trash) => self.handle_trash(trash)?,
             PlayerAction::Discard(cards) => {
+                validate_unique_indices(
+                    cards,
+                    self.curr_player().hand.len(),
+                    "card",
+                )?;
                 self.players[self.curr_player_idx].discard_cards(cards);
             }
             PlayerAction::FinishTurn => {
@@ -360,18 +364,36 @@ impl GameState {
     }
 
     fn handle_buy(&mut self, buy: &BuyCardAction) -> Result<(), String> {
-        let bcard = self.buyable_card(&buy.index);
+        let bcard = match buy.index {
+            BuyIndex::Shop(i) => self.shop.get(i),
+            BuyIndex::Storage(i) => self.storage.get(i),
+        }
+        .ok_or_else(|| format!("Invalid buy index: {:?}", buy.index))?;
         if bcard.quantity == 0 {
             return Err("Card is out of stock".into());
         }
         let player = self.curr_player();
         let hand = &player.hand;
         let tokens = &player.tokens;
+        validate_unique_indices(&buy.cards, hand.len(), "card")?;
+        validate_unique_indices(&buy.tokens, tokens.len(), "token")?;
+        let mut num_double_use = 0usize;
+        for &i in &buy.tokens {
+            match tokens[i] {
+                BonusToken::Desert(_) => {}
+                BonusToken::DoubleUse => num_double_use += 1,
+                other => {
+                    return Err(format!(
+                        "Cannot use token {other:?} when buying a card"
+                    ));
+                }
+            }
+        }
         let bucks: u8 = buy
             .cards
             .iter()
-            .map(|i| hand[*i].gold_value())
-            .chain(buy.tokens.iter().map(|i| tokens[*i].gold_value()))
+            .map(|&i| hand[i].gold_value())
+            .chain(buy.tokens.iter().map(|&i| tokens[i].gold_value()))
             .sum();
         let mut is_free_buy = false;
         if bucks < bcard.cost {
@@ -398,14 +420,18 @@ impl GameState {
         // it's possible to use a single-use card as part of the payment without
         // triggering the single-use condition, so we only want to trash it if
         // it's actually providing non-default value (gold or a free buy).
-        let single_use_idxs: Vec<usize> = buy
+        let mut single_use_idxs: Vec<usize> = buy
             .cards
             .iter()
             .cloned()
             .filter(|&i| {
-                hand[i].single_use && (is_free_buy || hand[i].gold_value() > 0)
+                hand[i].single_use && (is_free_buy || hand[i].gold_value() > 1)
             })
             .collect();
+        // Each DoubleUse token saves one single-use card from being trashed.
+        for _ in 0..num_double_use {
+            single_use_idxs.pop();
+        }
         let card = bcard.to_card();
         if is_free_buy {
             // Just take the card without moving from storage to shop.
@@ -434,46 +460,42 @@ impl GameState {
             take_card(&mut self.shop, shop_idx);
         }
         // Add the newly-bought card to the player's discard pile.
-        self.players[self.curr_player_idx].discard.push(card);
-        // Discard or trash the cards used to pay for the purchase.
-        if single_use_idxs.is_empty() {
-            self.players[self.curr_player_idx].mark_played(&buy.cards);
-        } else if single_use_idxs.len() == buy.cards.len() {
-            // All cards used were single-use, so trash them all.
-            self.players[self.curr_player_idx].trash_cards(&buy.cards);
-        } else {
-            // We have a mix: some cards to trash, some to discard.
-            let p = &mut self.players[self.curr_player_idx];
-            for i in &buy.cards {
-                if !single_use_idxs.contains(i) {
-                    p.played.push(p.hand[*i].clone());
-                }
+        let p = &mut self.players[self.curr_player_idx];
+        p.discard.push(card);
+        // Move non-single-use paid cards to played, and remove all paid cards
+        // from hand (effectively trashing the single-use ones).
+        for &i in &buy.cards {
+            if !single_use_idxs.contains(&i) {
+                p.played.push(p.hand[i].clone());
             }
-            p.hand.clear();
         }
+        p.trash_cards(&buy.cards);
         // Ensure we only buy one card per turn (excluding free buys).
         if !is_free_buy {
-            self.players[self.curr_player_idx].can_buy = false;
+            p.can_buy = false;
         }
+        // Trash any used tokens.
+        p.trash_tokens(&buy.tokens);
         // Ensure the shop remains sorted by cost. We only ever remove from
         // storage, so no need to re-sort that.
         self.shop.sort_unstable_by_key(|c| c.cost);
-        // Trash any used tokens.
-        self.players[self.curr_player_idx].trash_tokens(&buy.tokens);
         Ok(())
     }
 
-    /// Returns an optional index into mv.path to ignore for movement.
+    /// Returns the sequence of hex coordinates actually entered during the move.
     fn handle_move(
         &mut self,
         mv: &MoveAction,
-    ) -> Result<Option<usize>, String> {
+    ) -> Result<Vec<AxialCoord>, String> {
         if mv.path.is_empty() {
             return Err("Must move at least once".into());
         }
-        let tokens = &self.curr_player().tokens;
-        for idx in &mv.tokens {
-            match tokens[*idx] {
+        let player = self.curr_player();
+        validate_unique_indices(&mv.cards, player.hand.len(), "card")?;
+        validate_unique_indices(&mv.tokens, player.tokens.len(), "token")?;
+        let tokens = &player.tokens;
+        for &idx in &mv.tokens {
+            match tokens[idx] {
                 BonusToken::ReplaceHand => {
                     return Err("Cannot move while replacing hand".into());
                 }
@@ -486,7 +508,7 @@ impl GameState {
                 _ => {}
             }
         }
-        let mut pos = self.curr_player().position;
+        let mut pos = player.position;
         let mut board_idx = self
             .map
             .node_at(pos)
@@ -494,16 +516,18 @@ impl GameState {
             .board_idx as usize;
         let mut move_cost: [u8; 3] = [0, 0, 0];
         let mut card_cost = 0;
-        let mut broken_barrier = None;
+        let mut broken_barriers: Vec<usize> = Vec::new();
+        let mut entered_village = false;
         let mut visited_cave = None;
-        let mut ignore_idx = None;
-        for (path_idx, dir) in mv.path.iter().enumerate() {
+        let mut moved_positions: Vec<AxialCoord> = Vec::new();
+        for dir in &mv.path {
             let mut next_pos = dir.neighbor_coord(pos);
             if let Some(next_node) = self.map.node_at(next_pos) {
                 // Check for barriers first, as these act like pseudo-nodes.
                 let next_board_idx = next_node.board_idx as usize;
                 if let Some(barrier_idx) =
                     self.barrier_index(board_idx, next_board_idx)
+                    && !broken_barriers.contains(&barrier_idx)
                 {
                     let bar = &self.barriers[barrier_idx];
                     match bar.terrain {
@@ -515,8 +539,7 @@ impl GameState {
                             return Err(format!("Invalid barrier: {bar:?}",));
                         }
                     }
-                    broken_barrier = Some(barrier_idx);
-                    ignore_idx = Some(path_idx);
+                    broken_barriers.push(barrier_idx);
                 } else {
                     // Regular movement onto the next node.
                     match next_node.terrain {
@@ -531,11 +554,13 @@ impl GameState {
                         }
                         Terrain::Cave => {
                             visited_cave = Some(next_pos);
-                            ignore_idx = Some(path_idx);
                             next_pos = pos;
                         }
                         Terrain::Swamp => card_cost += next_node.cost,
-                        Terrain::Village => card_cost += next_node.cost,
+                        Terrain::Village => {
+                            card_cost += next_node.cost;
+                            entered_village = true;
+                        }
                     }
                     if visited_cave.is_none()
                         && self.is_occupied(next_pos)
@@ -548,6 +573,9 @@ impl GameState {
                             "Cannot move to occupied node {:?}",
                             next_pos
                         ));
+                    }
+                    if visited_cave.is_none() {
+                        moved_positions.push(next_pos);
                     }
                     pos = next_pos;
                 }
@@ -565,11 +593,14 @@ impl GameState {
             if !mv.cards.is_empty() {
                 return Err("Cannot use cards to visit a cave".to_string());
             }
+            if !mv.tokens.is_empty() {
+                return Err("Cannot use tokens to visit a cave".to_string());
+            }
             if self.curr_player().visited_caves.contains(&cave_pos) {
                 return Err("Already visited this cave, must move away before returning".into());
             }
             self.give_bonus(cave_pos)?;
-            return Ok(ignore_idx);
+            return Ok(moved_positions);
         }
 
         // Handle cards/tokens that provide a free move.
@@ -582,7 +613,7 @@ impl GameState {
             }
             card_cost = 0;
             move_cost = [0, 0, 0];
-            if let Some(barrier_idx) = broken_barrier {
+            if let Some(&barrier_idx) = broken_barriers.first() {
                 let barrier = &self.barriers[barrier_idx];
                 match barrier.terrain {
                     // Movement-based barriers cannot be broken with a free move.
@@ -646,6 +677,19 @@ impl GameState {
                         mv.cards.len()
                     ));
                 }
+                for &i in &mv.tokens {
+                    if !matches!(
+                        tokens[i],
+                        BonusToken::ShareHex
+                            | BonusToken::SwapSymbol
+                            | BonusToken::DoubleUse
+                    ) {
+                        return Err(format!(
+                            "Cannot combine token {:?} with card movement",
+                            tokens[i]
+                        ));
+                    }
+                }
                 let card = &hand[mv.cards[0]];
                 // Ensure we have enough movement of the required type.
                 if mv
@@ -681,26 +725,35 @@ impl GameState {
                 for &i in &mv.tokens {
                     match &tokens[i] {
                         BonusToken::Jungle(m) => {
-                            if move_cost[0] > *m {
+                            if move_cost[0] > *m
+                                || move_cost[1] > 0
+                                || move_cost[2] > 0
+                            {
                                 return Err(format!(
-                                    "Need {}+ jungle movement, but token has {m}",
-                                    move_cost[0]
+                                    "Cannot cover move cost {:?} with Jungle({m}) token",
+                                    move_cost
                                 ));
                             }
                         }
                         BonusToken::Desert(m) => {
-                            if move_cost[1] > *m {
+                            if move_cost[1] > *m
+                                || move_cost[0] > 0
+                                || move_cost[2] > 0
+                            {
                                 return Err(format!(
-                                    "Need {}+ desert movement, but token has {m}",
-                                    move_cost[1]
+                                    "Cannot cover move cost {:?} with Desert({m}) token",
+                                    move_cost
                                 ));
                             }
                         }
                         BonusToken::Water(m) => {
-                            if move_cost[2] > *m {
+                            if move_cost[2] > *m
+                                || move_cost[0] > 0
+                                || move_cost[1] > 0
+                            {
                                 return Err(format!(
-                                    "Need {}+ water movement, but token has {m}",
-                                    move_cost[2]
+                                    "Cannot cover move cost {:?} with Water({m}) token",
+                                    move_cost
                                 ));
                             }
                         }
@@ -714,10 +767,9 @@ impl GameState {
                                     .into(),
                             );
                         }
-                        _ => {
+                        other => {
                             return Err(format!(
-                                "Cannot use token {:?} to move",
-                                tokens[mv.tokens[0]]
+                                "Cannot use token {other:?} to move"
                             ));
                         }
                     }
@@ -742,10 +794,7 @@ impl GameState {
         // Update the player's position and cards.
         let player = &mut self.players[self.curr_player_idx];
         player.position = pos;
-        if is_single_use
-            || (card_cost > 0
-                && self.map.with_terrain(pos, Terrain::Village).is_some())
-        {
+        if is_single_use || (card_cost > 0 && entered_village) {
             player.trash_cards(&mv.cards);
         } else {
             player.mark_played(&mv.cards);
@@ -756,15 +805,16 @@ impl GameState {
             .retain(|&cave_pos| pos.is_adjacent(cave_pos));
         // Trash any used tokens.
         player.trash_tokens(&mv.tokens);
-        // Remove broken barriers from the game.
-        if let Some(idx) = broken_barrier {
+        // Remove broken barriers from the game (in reverse index order).
+        broken_barriers.sort_unstable_by(|a, b| b.cmp(a));
+        for idx in broken_barriers {
             let barrier = self.barriers.swap_remove(idx);
             player.broken_barriers.push(data::BrokenBarrier {
                 terrain: barrier.terrain,
                 cost: barrier.cost,
             });
         }
-        Ok(ignore_idx)
+        Ok(moved_positions)
     }
 
     fn handle_draw(
@@ -858,6 +908,7 @@ impl GameState {
                 num_to_trash, num_allowed,
             ));
         }
+        validate_unique_indices(trash, self.curr_player().hand.len(), "card")?;
         self.players[self.curr_player_idx].trash_cards(trash);
         self.players[self.curr_player_idx].trashes -= num_to_trash;
         Ok(())
@@ -868,6 +919,14 @@ impl GameState {
             .iter()
             .any(|(p, tokens)| *p == pos && !tokens.is_empty())
             && !self.curr_player().visited_caves.contains(&pos)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_cave_bonuses_for_test(
+        &mut self,
+        bonuses: Vec<(AxialCoord, Vec<BonusToken>)>,
+    ) {
+        self.bonuses = bonuses;
     }
 
     fn give_bonus(&mut self, pos: AxialCoord) -> Result<(), String> {
@@ -906,6 +965,24 @@ impl GameState {
                 || (b.from_board == to_board && b.to_board == from_board)
         })
     }
+}
+
+fn validate_unique_indices(
+    indices: &[usize],
+    len: usize,
+    label: &str,
+) -> Result<(), String> {
+    for (pos, &i) in indices.iter().enumerate() {
+        if i >= len {
+            return Err(format!(
+                "Invalid {label} index {i}, given {len} {label}s"
+            ));
+        }
+        if indices[pos + 1..].contains(&i) {
+            return Err(format!("Duplicate {label} index {i}"));
+        }
+    }
+    Ok(())
 }
 
 fn take_card(cards: &mut Vec<BuyableCard>, idx: usize) {
@@ -954,5 +1031,360 @@ mod tests {
         assert_eq!(game.players.len(), 4);
         assert_eq!(game.shop.len(), 6);
         assert_eq!(game.storage.len(), 12);
+    }
+
+    #[test]
+    fn buy_mixed_single_use_preserves_unspent_hand() {
+        use crate::cards::Card;
+        let rng = &mut rand::rng();
+        let mut game = GameState::new(2, "easy1", rng).unwrap();
+        let p = &mut game.players[0];
+        p.hand = vec![
+            // Treasure chest (4 gold = 8 half-gold, single-use)
+            Card {
+                movement: [0, 4, 0],
+                single_use: true,
+                action: None,
+            },
+            Card::explorer(),
+            Card::sailor(),
+        ];
+        // Buy a card using only cards 0 and 1, leaving Sailor (index 2) unspent.
+        let action = PlayerAction::BuyCard(BuyCardAction {
+            cards: vec![0, 1],
+            tokens: vec![],
+            index: BuyIndex::Shop(0),
+        });
+        game.process_action(&action, rng).unwrap();
+        assert_eq!(game.players[0].hand, vec![Card::sailor()]);
+        assert_eq!(game.players[0].played, vec![Card::explorer()]);
+    }
+
+    #[test]
+    fn buy_with_single_use_non_gold_card_does_not_trash() {
+        use crate::cards::Card;
+        let rng = &mut rand::rng();
+        let mut game = GameState::new(2, "easy1", rng).unwrap();
+        let machete = Card {
+            movement: [6, 0, 0],
+            single_use: true,
+            action: None,
+        };
+        game.players[0].hand = vec![machete.clone(), Card::traveler()];
+        // Buy Scout (cost 2) using Giant Machete (default 0.5 gold) + Traveler (1 gold).
+        let action = PlayerAction::BuyCard(BuyCardAction {
+            cards: vec![0, 1],
+            tokens: vec![],
+            index: BuyIndex::Shop(0),
+        });
+        game.process_action(&action, rng).unwrap();
+        assert!(game.players[0].hand.is_empty());
+        assert!(game.players[0].played.contains(&machete));
+    }
+
+    #[test]
+    fn buy_with_double_use_keeps_single_use_card() {
+        use crate::cards::Card;
+        let rng = &mut rand::rng();
+        let mut game = GameState::new(2, "easy1", rng).unwrap();
+        let chest = Card {
+            movement: [0, 4, 0],
+            single_use: true,
+            action: None,
+        };
+        game.players[0].hand = vec![chest.clone()];
+        game.players[0].tokens = vec![BonusToken::DoubleUse];
+        let action = PlayerAction::BuyCard(BuyCardAction {
+            cards: vec![0],
+            tokens: vec![0],
+            index: BuyIndex::Shop(0),
+        });
+        game.process_action(&action, rng).unwrap();
+        assert!(game.players[0].tokens.is_empty());
+        assert_eq!(game.players[0].played, vec![chest]);
+
+        // Also test FreeBuy (Transmitter) with DoubleUse.
+        let transmitter = Card {
+            movement: [0, 0, 0],
+            single_use: true,
+            action: Some(CardAction::FreeBuy),
+        };
+        game.players[0].hand = vec![transmitter.clone()];
+        game.players[0].tokens = vec![BonusToken::DoubleUse];
+        let free_buy = PlayerAction::BuyCard(BuyCardAction {
+            cards: vec![0],
+            tokens: vec![0],
+            index: BuyIndex::Storage(0),
+        });
+        game.process_action(&free_buy, rng).unwrap();
+        assert!(game.players[0].tokens.is_empty());
+        assert!(game.players[0].played.contains(&transmitter));
+
+        // Invalid token in buy should be rejected.
+        game.players[0].can_buy = true;
+        game.players[0].hand = vec![Card::traveler()];
+        game.players[0].tokens = vec![BonusToken::FreeMove];
+        let bad_buy = PlayerAction::BuyCard(BuyCardAction {
+            cards: vec![0],
+            tokens: vec![0],
+            index: BuyIndex::Shop(0),
+        });
+        assert!(game.process_action(&bad_buy, rng).is_err());
+    }
+
+    #[test]
+    fn move_with_mismatched_terrain_token_rejected() {
+        let rng = &mut rand::rng();
+        // (0,0) Jungle(1), (1,0) Water(2)
+        let j1 = serde_json::to_string(&Node {
+            terrain: Terrain::Jungle,
+            cost: 1,
+            board_idx: 0,
+        })
+        .unwrap();
+        let w2 = serde_json::to_string(&Node {
+            terrain: Terrain::Water,
+            cost: 2,
+            board_idx: 1,
+        })
+        .unwrap();
+        let map: HexMap = serde_json::from_str(&format!(
+            r#"{{"qs":[0,1],"rs":[0,0],"nodes":[{j1},{w2}],"finish_idx":1}}"#
+        ))
+        .unwrap();
+        let mut p = Player::new(AxialCoord { q: 0, r: 0 }, rng);
+        p.tokens = vec![BonusToken::Jungle(1)];
+        let mut game = GameState::from_parts(map, vec![p], 0);
+        let mv = PlayerAction::Move(MoveAction::single_token(
+            0,
+            vec![HexDirection::East],
+        ));
+        assert!(game.process_action(&mv, rng).is_err());
+    }
+
+    #[test]
+    fn swamp_barrier_from_village_does_not_trash_cards() {
+        use crate::cards::Card;
+        let rng = &mut rand::rng();
+        let v1 = serde_json::to_string(&Node {
+            terrain: Terrain::Village,
+            cost: 1,
+            board_idx: 0,
+        })
+        .unwrap();
+        let j1 = serde_json::to_string(&Node {
+            terrain: Terrain::Jungle,
+            cost: 1,
+            board_idx: 1,
+        })
+        .unwrap();
+        let map: HexMap = serde_json::from_str(&format!(
+            r#"{{"qs":[0,1],"rs":[0,0],"nodes":[{v1},{j1}],"finish_idx":1}}"#
+        ))
+        .unwrap();
+        let mut p = Player::new(AxialCoord { q: 0, r: 0 }, rng);
+        p.hand = vec![Card::explorer()];
+        let mut game = GameState::from_parts(map, vec![p], 0);
+        game.barriers.push(Barrier {
+            from_board: 0,
+            to_board: 1,
+            terrain: Terrain::Swamp,
+            cost: 1,
+            edges: vec![],
+        });
+        let mv = PlayerAction::Move(MoveAction::multi_card(
+            vec![0],
+            HexDirection::East,
+        ));
+        game.process_action(&mv, rng).unwrap();
+        assert_eq!(game.players[0].played, vec![Card::explorer()]);
+        assert!(game.barriers.is_empty());
+    }
+
+    #[test]
+    fn move_barrier_reentry_and_double_barrier() {
+        use crate::cards::Card;
+        let rng = &mut rand::rng();
+        let enc = |board_idx| {
+            serde_json::to_string(&Node {
+                terrain: Terrain::Jungle,
+                cost: 1,
+                board_idx,
+            })
+            .unwrap()
+        };
+        // Re-entry test: A(0,0) b0, C(0,1) b0, B(1,0) b1, D(1,1) b1
+        let map: HexMap = serde_json::from_str(&format!(
+            r#"{{"qs":[0,0,1,1],"rs":[0,1,0,1],"nodes":[{},{},{},{}],"finish_idx":2}}"#,
+            enc(0),
+            enc(0),
+            enc(1),
+            enc(1)
+        ))
+        .unwrap();
+        let mut p = Player::new(AxialCoord { q: 0, r: 0 }, rng);
+        p.hand = vec![Card {
+            movement: [3, 0, 0],
+            single_use: false,
+            action: None,
+        }];
+        let mut game = GameState::from_parts(map, vec![p], 0);
+        game.barriers.push(Barrier {
+            from_board: 0,
+            to_board: 1,
+            terrain: Terrain::Jungle,
+            cost: 1,
+            edges: vec![],
+        });
+        let mv = PlayerAction::Move(MoveAction::single_card(
+            0,
+            vec![
+                HexDirection::East,      // break 0->1
+                HexDirection::SouthEast, // move A(0,0) -> C(0,1) on board 0
+                HexDirection::East,      // move C(0,1) -> D(1,1) on board 1
+            ],
+        ));
+        game.process_action(&mv, rng).unwrap();
+        assert_eq!(game.players[0].position, AxialCoord { q: 1, r: 1 });
+        assert!(game.barriers.is_empty());
+
+        // Double barrier test: A(0,0) b0 | B(1,0) b1 | C(2,0) b2
+        let map2: HexMap = serde_json::from_str(&format!(
+            r#"{{"qs":[0,1,2],"rs":[0,0,0],"nodes":[{},{},{}],"finish_idx":3}}"#,
+            enc(0),
+            enc(1),
+            enc(2)
+        ))
+        .unwrap();
+        let mut p2 = Player::new(AxialCoord { q: 0, r: 0 }, rng);
+        p2.hand = vec![Card {
+            movement: [4, 0, 0],
+            single_use: false,
+            action: None,
+        }];
+        let mut game2 = GameState::from_parts(map2, vec![p2], 0);
+        game2.barriers.push(Barrier {
+            from_board: 0,
+            to_board: 1,
+            terrain: Terrain::Jungle,
+            cost: 1,
+            edges: vec![],
+        });
+        game2.barriers.push(Barrier {
+            from_board: 1,
+            to_board: 2,
+            terrain: Terrain::Jungle,
+            cost: 1,
+            edges: vec![],
+        });
+        let mv2 = PlayerAction::Move(MoveAction::single_card(
+            0,
+            vec![
+                HexDirection::East, // break 0->1
+                HexDirection::East, // move to B
+                HexDirection::East, // break 1->2
+                HexDirection::East, // move to C
+            ],
+        ));
+        game2.process_action(&mv2, rng).unwrap();
+        assert_eq!(game2.players[0].position, AxialCoord { q: 2, r: 0 });
+        assert!(game2.barriers.is_empty());
+        assert_eq!(game2.players[0].broken_barriers.len(), 2);
+    }
+
+    #[test]
+    fn invalid_and_duplicate_indices_return_err() {
+        use crate::cards::Card;
+        let rng = &mut rand::rng();
+        let mut game = GameState::new(2, "easy1", rng).unwrap();
+        game.players[0].hand = vec![Card::traveler()];
+        game.players[0].tokens = vec![BonusToken::Desert(1)];
+        game.players[0].trashes = 2;
+
+        // Out-of-bounds buy index / card / token.
+        assert!(
+            game.process_action(
+                &PlayerAction::BuyCard(BuyCardAction {
+                    cards: vec![0],
+                    tokens: vec![],
+                    index: BuyIndex::Shop(99),
+                }),
+                rng,
+            )
+            .is_err()
+        );
+        assert!(
+            game.process_action(
+                &PlayerAction::BuyCard(BuyCardAction {
+                    cards: vec![99],
+                    tokens: vec![],
+                    index: BuyIndex::Shop(0),
+                }),
+                rng,
+            )
+            .is_err()
+        );
+        // Duplicate card index to double-count gold.
+        assert!(
+            game.process_action(
+                &PlayerAction::BuyCard(BuyCardAction {
+                    cards: vec![0, 0],
+                    tokens: vec![],
+                    index: BuyIndex::Shop(1),
+                }),
+                rng,
+            )
+            .is_err()
+        );
+        // Duplicate token index.
+        assert!(
+            game.process_action(
+                &PlayerAction::BuyCard(BuyCardAction {
+                    cards: vec![],
+                    tokens: vec![0, 0],
+                    index: BuyIndex::Shop(1),
+                }),
+                rng,
+            )
+            .is_err()
+        );
+        // Out-of-bounds / duplicate discard and trash.
+        assert!(
+            game.process_action(&PlayerAction::Discard(vec![99]), rng)
+                .is_err()
+        );
+        assert!(
+            game.process_action(&PlayerAction::Discard(vec![0, 0]), rng)
+                .is_err()
+        );
+        assert!(
+            game.process_action(&PlayerAction::Trash(vec![99]), rng)
+                .is_err()
+        );
+        assert!(
+            game.process_action(&PlayerAction::Trash(vec![0, 0]), rng)
+                .is_err()
+        );
+        // Out-of-bounds move card / token.
+        assert!(
+            game.process_action(
+                &PlayerAction::Move(MoveAction::single_card(
+                    99,
+                    vec![HexDirection::East],
+                )),
+                rng,
+            )
+            .is_err()
+        );
+        assert!(
+            game.process_action(
+                &PlayerAction::Move(MoveAction::single_token(
+                    99,
+                    vec![HexDirection::East],
+                )),
+                rng,
+            )
+            .is_err()
+        );
     }
 }

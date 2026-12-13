@@ -86,6 +86,12 @@ fn run_game(args: &Args, rng: &mut impl Rng) -> Option<RunInfo> {
         match g.process_action(&act, rng) {
             Ok(ActionOutcome::GameOver) => {
                 let finishers = g.players_at_finish();
+                let scores = g.player_scores();
+                let winner = finishers
+                    .iter()
+                    .copied()
+                    .max_by_key(|&i| scores[i])
+                    .unwrap_or(0);
                 let rounds = g.round_idx;
                 if !args.quiet {
                     println!(
@@ -95,7 +101,7 @@ fn run_game(args: &Args, rng: &mut impl Rng) -> Option<RunInfo> {
                 return Some(RunInfo {
                     rounds,
                     actions: a,
-                    winner: finishers[0],
+                    winner,
                 });
             }
             Ok(_) => {}
@@ -154,8 +160,13 @@ impl Stats {
     }
 
     fn report(&self, name: &str) {
+        if self.count == 0 {
+            println!("{name}: no samples");
+            return;
+        }
         let mean = self.sum as f64 / self.count as f64;
-        let variance = (self.sum_sq as f64 / self.count as f64) - (mean * mean);
+        let variance =
+            ((self.sum_sq as f64 / self.count as f64) - (mean * mean)).max(0.0);
         println!(
             "{name}: min={}, max={}, mean={mean:.2}, stddev={:.2}",
             self.min,

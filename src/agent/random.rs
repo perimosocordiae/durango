@@ -16,9 +16,10 @@ impl Agent for RandomAgent {
             let idx = rng.random_range(0..valid_draws.len());
             return PlayerAction::Draw(valid_draws.swap_remove(idx));
         }
-        if can_safely_trash(me) {
-            let idx = rng.random_range(0..me.hand.len());
-            return PlayerAction::Trash(vec![idx]);
+        let mut trash_idxs = safe_trash_indices(me);
+        if !trash_idxs.is_empty() {
+            let idx = rng.random_range(0..trash_idxs.len());
+            return PlayerAction::Trash(vec![trash_idxs.swap_remove(idx)]);
         }
         let mut valid_moves = valid_move_actions(game);
         if !valid_moves.is_empty() {

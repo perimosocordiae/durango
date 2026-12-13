@@ -105,7 +105,7 @@ fn dump_svg(map: &HexMap, graph: &HexGraph, size: f32) {
             max_center.1 = cy;
         }
         // or use node.cost here
-        let label = if node.cost > 10 {
+        let label = if !node.is_passable() {
             "X".into()
         } else {
             format!("{} ({})", node.cost, dists[i])

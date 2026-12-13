@@ -121,7 +121,7 @@ impl DurangoAPI {
             .collect::<Vec<_>>();
         let player = &game.players[player_idx];
         let my_player = MyPlayer {
-            info: other_players.swap_remove(player_idx),
+            info: other_players.remove(player_idx),
             trashes: player.trashes,
             can_buy: player.can_buy,
         };
@@ -145,29 +145,16 @@ impl DurangoAPI {
         notice_cb: &mut dyn FnMut(&str, &str),
     ) -> Result<()> {
         // Take the action.
-        let mut ignored_idx = None;
         match self.state.process_action(action, &mut rand::rng())? {
             ActionOutcome::Ok => {}
             ActionOutcome::GameOver => {
                 self.game_over = true;
             }
-            ActionOutcome::IgnoreMoveIdx(idx) => {
-                ignored_idx = Some(idx);
-            }
-        }
-        // If this was a move, update history.
-        if let PlayerAction::Move(mv) = action {
-            let my_history = &mut self.history[self.state.curr_player_idx];
-            let (_, q, r) = my_history.last().unwrap();
-            let mut prev_pos = AxialCoord { q: *q, r: *r };
-            for (i, dir) in mv.path.iter().enumerate() {
-                if ignored_idx != Some(i) {
-                    prev_pos = dir.neighbor_coord(prev_pos);
-                    my_history.push((
-                        self.state.round_idx,
-                        prev_pos.q,
-                        prev_pos.r,
-                    ));
+            ActionOutcome::Moved(positions) => {
+                let my_history = &mut self.history[self.state.curr_player_idx];
+                let round_idx = self.state.round_idx;
+                for pos in positions {
+                    my_history.push((round_idx, pos.q, pos.r));
                 }
             }
         }
@@ -186,11 +173,17 @@ impl DurangoAPI {
         &mut self,
         notice_cb: &mut dyn FnMut(&str, &str),
     ) -> Result<()> {
+        const MAX_AI_ACTIONS: usize = 10_000;
+        let mut actions_taken = 0;
         while !self.game_over
             && let Some(ai) = &self.agents[self.state.curr_player_idx]
         {
+            if actions_taken >= MAX_AI_ACTIONS {
+                return Err("AI exceeded maximum actions without ending".into());
+            }
             let action = ai.choose_action(&self.state, &mut rand::rng());
             self.do_action(&action, notice_cb)?;
+            actions_taken += 1;
         }
         Ok(())
     }
@@ -387,4 +380,26 @@ fn self_play() {
     let restored_game: DurangoAPI =
         GameAPI::restore(&player_ids, &final_state).unwrap();
     assert_eq!(restored_game.state.player_positions(), final_positions);
+    assert_eq!(restored_game.player_scores(), game.player_scores());
+}
+
+#[test]
+fn player_view_preserves_other_players_order() {
+    let players = vec![
+        PlayerInfo::human("p0"),
+        PlayerInfo::human("p1"),
+        PlayerInfo::human("p2"),
+        PlayerInfo::human("p3"),
+    ];
+    let game: DurangoAPI =
+        GameAPI::init(&players, Some(r#"{"named_layout": "easy1"}"#)).unwrap();
+    let view_json = game.player_view("p0").unwrap();
+    let view: serde_json::Value = serde_json::from_str(&view_json).unwrap();
+    let other_idxs: Vec<u64> = view["other_players"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["player_idx"].as_u64().unwrap())
+        .collect();
+    assert_eq!(other_idxs, vec![1, 2, 3]);
 }

@@ -125,7 +125,7 @@ fn create_hex_distances(
         for &nbr_idx in &adj[idx] {
             if let Some(d) = dists.get(nbr_idx)
                 && *d > next_dist
-                && map.node_at_idx(nbr_idx).unwrap().cost < 10
+                && map.node_at_idx(nbr_idx).unwrap().is_passable()
             {
                 dists[nbr_idx] = next_dist;
                 queue.push_back((nbr_idx, next_dist));
@@ -182,7 +182,7 @@ fn custom_distances(
             if let Some(d) = dists.get(nbr_idx)
                 && next_cost < *d
                 && let Some(next_node) = map.node_at_idx(nbr_idx)
-                && next_node.cost < 10
+                && next_node.is_passable()
                 && next_node.board_idx >= start_board_idx
             {
                 dists[nbr_idx] = next_cost;
