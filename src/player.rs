@@ -20,6 +20,22 @@ pub struct Player {
     pub broken_barriers: Vec<BrokenBarrier>,
 }
 
+fn remove_indices<T>(
+    vec: &mut Vec<T>,
+    indices: &[usize],
+    mut on_removed: impl FnMut(T),
+) {
+    match indices {
+        [] => {}
+        &[i] => on_removed(vec.swap_remove(i)),
+        _ => {
+            for i in rev_sorted(indices) {
+                on_removed(vec.swap_remove(i));
+            }
+        }
+    }
+}
+
 fn rev_sorted(xs: &[usize]) -> Vec<usize> {
     let mut result = xs.to_vec();
     result.sort_unstable_by(|a, b| b.cmp(a));
@@ -76,30 +92,19 @@ impl Player {
     }
     /// Move specified `cards` from self.hand into self.played.
     pub(crate) fn mark_played(&mut self, cards: &[usize]) {
-        for i in rev_sorted(cards) {
-            self.played.push(self.hand.swap_remove(i));
-        }
+        remove_indices(&mut self.hand, cards, |c| self.played.push(c));
     }
     /// Move specified `cards` from self.hand directly into self.discard.
     pub(crate) fn discard_cards(&mut self, cards: &[usize]) {
-        for i in rev_sorted(cards) {
-            self.discard.push(self.hand.swap_remove(i));
-        }
+        remove_indices(&mut self.hand, cards, |c| self.discard.push(c));
     }
     /// Remove specified `cards` from self.hand permanently.
     pub(crate) fn trash_cards(&mut self, cards: &[usize]) {
-        for i in rev_sorted(cards) {
-            self.hand.swap_remove(i);
-        }
+        remove_indices(&mut self.hand, cards, |_| {});
     }
     /// Remove specified `tokens` from self.tokens permanently.
     pub(crate) fn trash_tokens(&mut self, tokens: &[usize]) {
-        if tokens.is_empty() {
-            return;
-        }
-        for i in rev_sorted(tokens) {
-            self.tokens.swap_remove(i);
-        }
+        remove_indices(&mut self.tokens, tokens, |_| {});
     }
     /// Fill hand from the deck, adding shuffled cards from the discard if needed.
     pub(crate) fn fill_hand(
@@ -149,7 +154,7 @@ impl Player {
         self.deck.len()
     }
 
-    fn cards_iter(&self) -> impl Iterator<Item = &Card> {
+    pub(crate) fn cards_iter(&self) -> impl Iterator<Item = &Card> {
         self.hand
             .iter()
             .chain(self.played.iter())

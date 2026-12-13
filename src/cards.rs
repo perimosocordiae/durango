@@ -1,7 +1,16 @@
 use serde::{Deserialize, Serialize};
 
 #[derive(
-    Serialize, Deserialize, Debug, Clone, PartialEq, Eq, PartialOrd, Ord,
+    Serialize,
+    Deserialize,
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
 )]
 pub enum CardAction {
     FreeBuy,
@@ -54,11 +63,13 @@ impl BuyableCard {
     }
     /// Convert to a regular Card, after purchase.
     pub fn to_card(&self) -> Card {
-        self.card.clone()
+        self.card
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Serialize, Deserialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash,
+)]
 pub struct Card {
     // [Jungle, Desert, Water]
     pub movement: [u8; 3],

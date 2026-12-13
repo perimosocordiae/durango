@@ -6,6 +6,7 @@ use crate::graph::HexGraph;
 use crate::player::Player;
 use rand::prelude::SliceRandom;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 const MOVE_TYPES: [&str; 3] = ["jungle", "desert", "water"];
 
@@ -95,8 +96,8 @@ pub enum ActionOutcome {
 
 #[derive(Clone)]
 pub struct GameState {
-    pub map: HexMap,
-    pub graph: HexGraph,
+    pub map: Arc<HexMap>,
+    pub graph: Arc<HexGraph>,
     pub barriers: Vec<Barrier>,
     pub players: Vec<Player>,
     pub shop: Vec<BuyableCard>,
@@ -172,8 +173,8 @@ impl GameState {
             })
             .collect();
         Ok(Self {
-            map,
-            graph,
+            map: Arc::new(map),
+            graph: Arc::new(graph),
             barriers,
             players,
             shop: vec![
@@ -229,8 +230,8 @@ impl GameState {
         round_idx: usize,
     ) -> Self {
         Self {
-            graph: HexGraph::new(&map),
-            map,
+            graph: Arc::new(HexGraph::new(&map)),
+            map: Arc::new(map),
             barriers: vec![],
             players,
             shop: vec![],
@@ -488,7 +489,7 @@ impl GameState {
         // from hand (effectively trashing the single-use ones).
         for &i in &buy.cards {
             if !single_use_idxs.contains(&i) {
-                p.played.push(p.hand[i].clone());
+                p.played.push(p.hand[i]);
             }
         }
         p.trash_cards(&buy.cards);
@@ -1091,7 +1092,7 @@ mod tests {
             single_use: true,
             action: None,
         };
-        game.players[0].hand = vec![machete.clone(), Card::traveler()];
+        game.players[0].hand = vec![machete, Card::traveler()];
         // Buy Scout (cost 2) using Giant Machete (default 0.5 gold) + Traveler (1 gold).
         let action = PlayerAction::BuyCard(BuyCardAction {
             cards: vec![0, 1],
@@ -1113,7 +1114,7 @@ mod tests {
             single_use: true,
             action: None,
         };
-        game.players[0].hand = vec![chest.clone()];
+        game.players[0].hand = vec![chest];
         game.players[0].tokens = vec![BonusToken::DoubleUse];
         let action = PlayerAction::BuyCard(BuyCardAction {
             cards: vec![0],
@@ -1130,7 +1131,7 @@ mod tests {
             single_use: true,
             action: Some(CardAction::FreeBuy),
         };
-        game.players[0].hand = vec![transmitter.clone()];
+        game.players[0].hand = vec![transmitter];
         game.players[0].tokens = vec![BonusToken::DoubleUse];
         let free_buy = PlayerAction::BuyCard(BuyCardAction {
             cards: vec![0],

@@ -1,5 +1,6 @@
 use rand::RngCore;
 use std::cell::RefCell;
+use std::collections::HashMap;
 
 use crate::agent::common::*;
 use crate::cards::{Card, CardAction};
@@ -20,7 +21,16 @@ fn map_cache_key(game: &GameState) -> MapCacheKey {
 }
 
 trait GameScorer {
-    fn score_game_state(&self, game: &GameState) -> f64;
+    type Cache;
+
+    fn init_cache(&self, game: &GameState) -> Self::Cache;
+    fn score_game_state(&self, game: &GameState, cache: &Self::Cache) -> f64;
+    fn needs_cache_update(
+        &self,
+        action: &PlayerAction,
+        prev_num_cards: usize,
+        next_num_cards: usize,
+    ) -> bool;
 }
 
 pub(super) struct StaticDistanceTurnPlanner {
@@ -60,11 +70,15 @@ impl Agent for StaticDistanceTurnPlanner {
         game: &GameState,
         _rng: &mut dyn RngCore,
     ) -> PlayerAction {
-        find_best_action(self, game, 0).action
+        choose_best_action(self, game)
     }
 }
 impl GameScorer for StaticDistanceTurnPlanner {
-    fn score_game_state(&self, game: &GameState) -> f64 {
+    type Cache = ();
+
+    fn init_cache(&self, _game: &GameState) {}
+
+    fn score_game_state(&self, game: &GameState, _cache: &()) -> f64 {
         let me = game.curr_player();
         let my_idx = game.map.node_idx(me.position).unwrap();
         let dist_to_finish = self.dist_to_finish(game, my_idx);
@@ -77,14 +91,19 @@ impl GameScorer for StaticDistanceTurnPlanner {
             + (num_barriers as f64) * 100.0
             + dist_to_finish * -1000.0
     }
+
+    fn needs_cache_update(
+        &self,
+        _action: &PlayerAction,
+        _prev_num_cards: usize,
+        _next_num_cards: usize,
+    ) -> bool {
+        false
+    }
 }
 
 fn score_player_cards(player: &Player) -> f64 {
-    let mut score = 0.0;
-    for (card, count) in player.all_cards() {
-        score += score_card(card) * (count as f64);
-    }
-    score
+    player.cards_iter().map(score_card).sum()
 }
 
 fn score_card(card: &Card) -> f64 {
@@ -97,6 +116,81 @@ fn score_card(card: &Card) -> f64 {
     }
 }
 
+/// Precomputed per-(terrain, cost) traversal weights for a player's deck.
+struct TraversalCosts {
+    // [jungle, desert, water][cost 0..=4]
+    movement: [[f64; 5]; 3],
+    swamp_village: f64,
+    impassable: f64,
+}
+
+impl TraversalCosts {
+    fn from_player(player: &Player) -> Self {
+        let mut counts = [[0usize; 5]; 3];
+        let mut total_cards = 0usize;
+        for card in player.cards_iter() {
+            match card.action {
+                None => {
+                    total_cards += 1;
+                    for (t, &mv) in card.movement.iter().enumerate() {
+                        let max_c = (mv as usize).min(4);
+                        for cell in &mut counts[t][1..=max_c] {
+                            *cell += 1;
+                        }
+                    }
+                }
+                Some(CardAction::FreeMove) => {
+                    total_cards += 1;
+                    for row in &mut counts {
+                        for cell in &mut row[1..] {
+                            *cell += 1;
+                        }
+                    }
+                }
+                Some(_) => {
+                    // Other actions don't help with movement, so excluding them
+                    // from total_cards keeps them valuable to the planner.
+                }
+            }
+        }
+        let denom = (total_cards as f64).max(1.0);
+        let weight = |num: usize| 1.0 - (num as f64 / denom).max(1e-3).ln();
+        let impassable = weight(0);
+        let mut movement = [[impassable; 5]; 3];
+        for t in 0..3 {
+            movement[t][0] = weight(total_cards);
+            for c in 1..=4 {
+                movement[t][c] = weight(counts[t][c]);
+            }
+        }
+        Self {
+            movement,
+            swamp_village: weight(total_cards),
+            impassable,
+        }
+    }
+
+    fn cost_for(&self, node: &Node) -> f64 {
+        let cost = node.cost as usize;
+        match node.terrain {
+            Terrain::Invalid | Terrain::Cave => self.impassable,
+            Terrain::Swamp | Terrain::Village => self.swamp_village,
+            Terrain::Jungle => self.movement[0]
+                .get(cost)
+                .copied()
+                .unwrap_or(self.impassable),
+            Terrain::Desert => self.movement[1]
+                .get(cost)
+                .copied()
+                .unwrap_or(self.impassable),
+            Terrain::Water => self.movement[2]
+                .get(cost)
+                .copied()
+                .unwrap_or(self.impassable),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct DynamicCostTurnPlanner {}
 impl Agent for DynamicCostTurnPlanner {
@@ -105,20 +199,22 @@ impl Agent for DynamicCostTurnPlanner {
         game: &GameState,
         _rng: &mut dyn RngCore,
     ) -> PlayerAction {
-        find_best_action(self, game, 0).action
+        choose_best_action(self, game)
     }
 }
 impl GameScorer for DynamicCostTurnPlanner {
-    fn score_game_state(&self, game: &GameState) -> f64 {
+    type Cache = Vec<f64>;
+
+    fn init_cache(&self, game: &GameState) -> Vec<f64> {
+        let costs = TraversalCosts::from_player(game.curr_player());
+        game.graph.distances_to_finish(&game.map, 0, |node: &Node| {
+            costs.cost_for(node)
+        })
+    }
+
+    fn score_game_state(&self, game: &GameState, dists: &Vec<f64>) -> f64 {
         let me = game.curr_player();
         let my_idx = game.map.node_idx(me.position).unwrap();
-        let my_board_idx = game.map.node_at_idx(my_idx).unwrap().board_idx;
-        let my_cards = me.all_cards();
-        let dists = game.graph.distances_to_finish(
-            &game.map,
-            my_board_idx,
-            |node: &Node| 1.0 - traversability(node, &my_cards).max(1e-3).ln(),
-        );
         let num_tokens = me.tokens.len();
         let num_barriers = me.broken_barriers.len();
         // No need to score cards here since traversability already factors them in.
@@ -126,126 +222,203 @@ impl GameScorer for DynamicCostTurnPlanner {
             + (num_barriers as f64) * 100.0
             + dists[my_idx] * -1000.0
     }
+
+    fn needs_cache_update(
+        &self,
+        action: &PlayerAction,
+        prev_num_cards: usize,
+        next_num_cards: usize,
+    ) -> bool {
+        matches!(action, PlayerAction::BuyCard(_) | PlayerAction::Trash(_))
+            || prev_num_cards != next_num_cards
+    }
 }
 
-// Compute the likelihood of being able to traverse this node,
-// given the player's cards.
-fn traversability(node: &Node, player_cards: &[(&Card, usize)]) -> f64 {
-    let mut num_can_traverse = 0;
-    let mut total_cards = 0;
-    for &(card, count) in player_cards {
-        match card.action {
-            None => {
-                if can_traverse(node, card) {
-                    num_can_traverse += count;
-                }
-                total_cards += count;
-            }
-            Some(CardAction::FreeMove) => {
-                // Free move cards can always traverse.
-                num_can_traverse += count;
-                total_cards += count;
-            }
-            Some(_) => {
-                // Other actions don't help with movement, but we can make them
-                // valuable to the agent by excluding them from the total.
-            }
+#[derive(PartialEq, Eq, Hash)]
+struct TurnStateKey {
+    position: AxialCoord,
+    hand: Vec<Card>,
+    new_played: Vec<Card>,
+    new_discard: Vec<Card>,
+    tokens: Vec<BonusToken>,
+    visited_caves: Vec<AxialCoord>,
+    barriers_mask: u64,
+    trashes: usize,
+    can_buy: bool,
+}
+
+struct SearchContext {
+    initial_played_len: usize,
+    initial_discard_len: usize,
+    memo: HashMap<TurnStateKey, (usize, f64)>,
+}
+
+impl SearchContext {
+    fn new(game: &GameState) -> Self {
+        let me = game.curr_player();
+        Self {
+            initial_played_len: me.played.len(),
+            initial_discard_len: me.discard.len(),
+            memo: HashMap::new(),
         }
     }
-    num_can_traverse as f64 / (total_cards as f64).max(1.0)
-}
 
-fn can_traverse(node: &Node, card: &Card) -> bool {
-    match node.terrain {
-        Terrain::Invalid | Terrain::Cave => false,
-        Terrain::Swamp | Terrain::Village => true,
-        Terrain::Jungle => card.movement[0] >= node.cost,
-        Terrain::Desert => card.movement[1] >= node.cost,
-        Terrain::Water => card.movement[2] >= node.cost,
+    fn state_key(&self, game: &GameState) -> TurnStateKey {
+        let me = game.curr_player();
+        let mut hand = me.hand.clone();
+        hand.sort_unstable();
+        let mut new_played = me.played[self.initial_played_len..].to_vec();
+        new_played.sort_unstable();
+        let mut new_discard = me.discard[self.initial_discard_len..].to_vec();
+        new_discard.sort_unstable();
+        let mut tokens = me.tokens.clone();
+        tokens.sort_unstable();
+        let mut visited_caves = me.visited_caves.clone();
+        visited_caves.sort_unstable();
+        let barriers_mask = game.barriers.iter().fold(0u64, |mask, b| {
+            if b.from_board < 64 {
+                mask | (1u64 << b.from_board)
+            } else {
+                mask
+            }
+        });
+        TurnStateKey {
+            position: me.position,
+            hand,
+            new_played,
+            new_discard,
+            tokens,
+            visited_caves,
+            barriers_mask,
+            trashes: me.trashes,
+            can_buy: me.can_buy,
+        }
     }
 }
 
-struct ActionScore {
-    action: PlayerAction,
-    score: f64,
-}
 const MAX_DEPTH: usize = 5;
-fn find_best_action(
+
+fn simulate_action(game: &GameState, action: &PlayerAction) -> GameState {
+    let mut simulated_game = game.clone();
+    if let Err(e) = simulated_game.process_deterministic_action(action) {
+        let p = simulated_game.curr_player();
+        panic!(
+            "Simulation failed: {e}\n for move: {action:?}\n hand={:?}\n tokens={:?}",
+            p.hand, p.tokens
+        );
+    }
+    // Prevent peeking/cheating with hidden cave bonus tokens during lookahead:
+    // keep the token count (+1) for scoring, but make the token inert inside search.
+    if let PlayerAction::Move(mv) = action
+        && mv.cards.is_empty()
+        && mv.tokens.is_empty()
+        && let Some(tok) = simulated_game.players
+            [simulated_game.curr_player_idx]
+            .tokens
+            .last_mut()
+    {
+        *tok = BonusToken::TrashCard;
+    }
+    simulated_game
+}
+
+fn choose_best_action(
     agent: &impl GameScorer,
     game: &GameState,
-    depth: usize,
-) -> ActionScore {
+) -> PlayerAction {
     // Hack: to avoid the possibility of an infinite loop of drawing cards,
     // only consider buy/move/trash actions if no draw actions are possible.
     // This also means the agent can't cheat by looking ahead in the deck.
-    // Only apply at depth == 0 so recursive cave visits don't return score 0.0.
-    if depth == 0
-        && let Some(draw) = valid_draw_actions(game).into_iter().next()
-    {
-        return ActionScore {
-            action: PlayerAction::Draw(draw),
-            score: 0.0,
-        };
+    if let Some(draw) = valid_draw_actions(game).into_iter().next() {
+        return PlayerAction::Draw(draw);
     }
 
+    let cache = agent.init_cache(game);
     let num_cards = game.curr_player().hand.len();
-    let mut best = ActionScore {
-        action: if num_cards == 0 {
-            PlayerAction::FinishTurn
-        } else {
-            PlayerAction::Discard((0..num_cards).collect())
-        },
-        score: agent.score_game_state(game),
+    let prev_num_cards = game.curr_player().num_cards();
+    let mut best_action = if num_cards == 0 {
+        PlayerAction::FinishTurn
+    } else {
+        PlayerAction::Discard((0..num_cards).collect())
     };
-    if depth >= MAX_DEPTH {
-        return best;
-    }
+    let mut best_score = agent.score_game_state(game, &cache);
 
+    let mut ctx = SearchContext::new(game);
     for action in all_actions(game) {
-        let mut simulated_game = game.clone();
-        if let Err(e) = simulated_game.process_deterministic_action(&action) {
-            let p = simulated_game.curr_player();
-            panic!(
-                "Simulation failed: {e}\n for move: {action:?}\n hand={:?}\n tokens={:?}",
-                p.hand, p.tokens
-            );
-        }
-        // Prevent peeking/cheating with hidden cave bonus tokens during lookahead:
-        // keep the token count (+1) for scoring, but make the token inert inside search.
-        if let PlayerAction::Move(mv) = &action
-            && mv.cards.is_empty()
-            && mv.tokens.is_empty()
-            && let Some(tok) = simulated_game.players
-                [simulated_game.curr_player_idx]
-                .tokens
-                .last_mut()
-        {
-            *tok = BonusToken::TrashCard;
-        }
-        let res = find_best_action(agent, &simulated_game, depth + 1);
-        if res.score > best.score {
-            best = ActionScore {
-                action,
-                score: res.score,
-            };
+        let simulated_game = simulate_action(game, &action);
+        let next_num_cards = simulated_game.curr_player().num_cards();
+        let score = if agent.needs_cache_update(
+            &action,
+            prev_num_cards,
+            next_num_cards,
+        ) {
+            let next_cache = agent.init_cache(&simulated_game);
+            find_best_score(agent, &simulated_game, &next_cache, 1, &mut ctx)
+        } else {
+            find_best_score(agent, &simulated_game, &cache, 1, &mut ctx)
+        };
+        if score > best_score {
+            best_score = score;
+            best_action = action;
         }
     }
     // Special case: if we'd simply discard 2+ cards, try using ReplaceHand.
     // We don't simulate this because it would "cheat" by looking at the deck.
     if num_cards > 1
-        && matches!(best.action, PlayerAction::Discard(_))
+        && matches!(best_action, PlayerAction::Discard(_))
         && let Some(idx) = game
             .curr_player()
             .tokens
             .iter()
             .position(|t| matches!(t, BonusToken::ReplaceHand))
     {
-        best.action = PlayerAction::Draw(DrawAction {
+        best_action = PlayerAction::Draw(DrawAction {
             card: None,
             token: Some(idx),
         });
     }
-    best
+    best_action
+}
+
+fn find_best_score<S: GameScorer>(
+    agent: &S,
+    game: &GameState,
+    cache: &S::Cache,
+    depth: usize,
+    ctx: &mut SearchContext,
+) -> f64 {
+    if depth >= MAX_DEPTH {
+        return agent.score_game_state(game, cache);
+    }
+
+    let key = ctx.state_key(game);
+    if let Some(&(prev_depth, prev_score)) = ctx.memo.get(&key)
+        && prev_depth <= depth
+    {
+        return prev_score;
+    }
+
+    let mut best_score = agent.score_game_state(game, cache);
+    let prev_num_cards = game.curr_player().num_cards();
+    for action in all_actions(game) {
+        let simulated_game = simulate_action(game, &action);
+        let next_num_cards = simulated_game.curr_player().num_cards();
+        let score = if agent.needs_cache_update(
+            &action,
+            prev_num_cards,
+            next_num_cards,
+        ) {
+            let next_cache = agent.init_cache(&simulated_game);
+            find_best_score(agent, &simulated_game, &next_cache, depth + 1, ctx)
+        } else {
+            find_best_score(agent, &simulated_game, cache, depth + 1, ctx)
+        };
+        if score > best_score {
+            best_score = score;
+        }
+    }
+    ctx.memo.insert(key, (depth, best_score));
+    best_score
 }
 
 // Get all valid actions for the current player, excluding draw-card actions.
@@ -281,9 +454,6 @@ mod tests {
     fn test_cave_draw_token_does_not_produce_zero_score() {
         use crate::data::{AxialCoord, HexMap};
         let rng = &mut rand::rng();
-        // Cave(-2,0) - W(-1,0) - S(0,0) - E(1,0) - E2(2,0) - Finish(3,0)
-        // Player at S(0,0) has one Explorer (J1). Moving West toward Cave
-        // shouldn't beat moving East toward Finish, even if Cave holds DrawCard.
         let j1 = serde_json::to_string(&Node {
             terrain: Terrain::Jungle,
             cost: 1,
@@ -296,13 +466,6 @@ mod tests {
             board_idx: 1,
         })
         .unwrap();
-        // Put Cave directly adjacent to S at (-1, 0) and Finish at (2, 0).
-        // Give player 1 Explorer (J1): visiting Cave + moving East is better than
-        // JUST visiting Cave without moving East! Wait: with score=0.0, visiting
-        // Cave immediately returns score=0.0 WITHOUT moving East, so let's make
-        // Cave at (-2, 0), West at (-1, 0) J1, S at (0, 0) J1, East at (1, 0) J1,
-        // Finish at (2, 0) J1, and give player J1. Moving West lets depth=1 visit
-        // Cave (depth=2 -> DrawCard -> score=0.0!), beating moving East (-1000)!
         let cave = serde_json::to_string(&Node {
             terrain: Terrain::Cave,
             cost: 99,

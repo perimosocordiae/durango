@@ -10,7 +10,16 @@ pub fn load_from_csv<T: for<'de> Deserialize<'de>>(
 }
 
 #[derive(
-    Serialize, Deserialize, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord,
+    Serialize,
+    Deserialize,
+    Default,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
 )]
 pub struct AxialCoord {
     pub q: i32,
@@ -115,7 +124,18 @@ impl Terrain {
     }
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, Copy)]
+#[derive(
+    Serialize,
+    Deserialize,
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+)]
 pub enum BonusToken {
     Jungle(u8),
     Desert(u8),
@@ -406,11 +426,14 @@ impl HexMap {
     /// Get the node index of a given coordinate.
     pub fn node_idx(&self, coord: AxialCoord) -> Option<usize> {
         let start_idx = self.qs.partition_point(|&q| q < coord.q);
+        if self.qs.get(start_idx) != Some(&coord.q) {
+            return None;
+        }
         let end_idx =
             self.qs[start_idx..].partition_point(|&q| q == coord.q) + start_idx;
         self.rs[start_idx..end_idx]
-            .iter()
-            .position(|&r| r == coord.r)
+            .binary_search(&coord.r)
+            .ok()
             .map(|i| i + start_idx)
     }
     /// Get the node at a given coordinate.

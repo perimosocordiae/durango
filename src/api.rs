@@ -288,7 +288,7 @@ impl GameAPI for DurangoAPI {
                     .iter()
                     .map(|&(c, num)| BuyableCard {
                         cost: 0,
-                        card: c.clone(),
+                        card: *c,
                         quantity: num as u8,
                     })
                     .collect(),
@@ -297,7 +297,7 @@ impl GameAPI for DurangoAPI {
             })
             .collect();
         let fs = FinalState {
-            map: self.state.map.clone(),
+            map: (*self.state.map).clone(),
             players,
             round_idx: self.state.round_idx,
             named_layout: self.named_layout.clone(),

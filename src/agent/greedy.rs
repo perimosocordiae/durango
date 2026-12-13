@@ -56,6 +56,11 @@ impl Agent for GreedyAgent {
         // Try to move as close to the finish as possible.
         let my_board_idx =
             game.map.node_at_idx(my_idx).unwrap().board_idx as usize;
+        // Deduplicate identical cards in hand before running BFS.
+        let mut uniq_hand: Vec<_> =
+            me.hand.iter().enumerate().map(|(i, c)| (c, i)).collect();
+        uniq_hand.sort_unstable();
+        uniq_hand.dedup_by(|a, b| a.0 == b.0);
         // Start with multi-card moves (single-tile only).
         let moves = game
             .graph
@@ -72,8 +77,9 @@ impl Agent for GreedyAgent {
             })
             // Look at all one-card moves.
             .chain(
-                (0..me.hand.len())
-                    .filter_map(|i| {
+                uniq_hand
+                    .into_iter()
+                    .filter_map(|(_, i)| {
                         all_moves_for_item(MoveIndex::Card(i), game, my_idx)
                     })
                     .flatten(),
