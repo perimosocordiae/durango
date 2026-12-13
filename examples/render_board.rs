@@ -50,7 +50,7 @@ fn dump_dot(map: &HexMap, graph: &HexGraph) {
             coord_to_string(&coord),
             coord,
             node.cost,
-            node_color(&node)
+            node_color(node)
         );
         for (_, next_pos, neighbor) in graph.neighbors_of_idx(map, i) {
             if !matches!(neighbor.terrain, Terrain::Invalid) {
@@ -117,7 +117,7 @@ fn dump_svg(map: &HexMap, graph: &HexGraph, size: f32) {
 <text x=\"{cx}\" y=\"{cy}\" font-size=\"{}\" dominant-baseline=\"middle\" text-anchor=\"middle\">{label}</text>
 </g>",
             axial_to_polygon(&coord, size),
-            node_color(&node),
+            node_color(node),
             size / 2.0,
         ));
     }
@@ -140,7 +140,7 @@ fn dump_svg(map: &HexMap, graph: &HexGraph, size: f32) {
 
 fn render(args: &Args) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let map = match &args.preset {
-        Some(name) => HexMap::create_named(&name),
+        Some(name) => HexMap::create_named(name),
         None => {
             let layout_csv =
                 format!("board,rotation,q,r\n{}", args.layout.join("\n"));

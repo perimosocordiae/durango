@@ -252,11 +252,8 @@ pub(super) fn all_moves_for_item<'a>(
             )
         }
         MoveIndex::Token(token_idx) => {
-            if let Some(mv) = token_to_movement(&me.tokens[*token_idx]) {
-                all_moves_helper(&mv, game, my_idx, None)
-            } else {
-                return None;
-            }
+            let mv = token_to_movement(&me.tokens[*token_idx])?;
+            all_moves_helper(&mv, game, my_idx, None)
         }
     };
     let double_use_idx = if let MoveIndex::Card(card_idx) = move_idx
@@ -344,11 +341,8 @@ fn all_free_moves(
             // Occupied hexes can only be moved into if we have a ShareHex token.
             let pos = game.map.coord_at_idx(nbr_idx)?;
             if game.is_occupied(pos) {
-                if let Some(share_idx) = share_hex_idx {
-                    action.tokens.push(share_idx);
-                } else {
-                    return None;
-                }
+                let share_idx = share_hex_idx?;
+                action.tokens.push(share_idx);
             }
             Some(MoveCandidate {
                 node_idx: nbr_idx,
@@ -407,12 +401,9 @@ fn all_moves_helper(
         }
         let mut new_tokens = elem.tokens.clone();
         if new_cost[terrain_idx] > movement[terrain_idx] {
-            if let Some(swap_idx) = swap_symbol_idx {
-                if !new_tokens.contains(&swap_idx) {
-                    new_tokens.push(swap_idx);
-                }
-            } else {
-                return None;
+            let swap_idx = swap_symbol_idx?;
+            if !new_tokens.contains(&swap_idx) {
+                new_tokens.push(swap_idx);
             }
         }
         Some((new_cost, new_tokens))

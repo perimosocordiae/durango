@@ -257,16 +257,12 @@ fn best_move_for_node(
     // Check if the destination is occupied.
     let pos = game.map.coord_at_idx(node_idx).unwrap();
     if game.is_occupied(pos) {
-        if let Some(share_idx) = game
+        let share_idx = game
             .curr_player()
             .tokens
             .iter()
-            .position(|t| matches!(t, BonusToken::ShareHex))
-        {
-            action.tokens.push(share_idx);
-        } else {
-            return None;
-        }
+            .position(|t| matches!(t, BonusToken::ShareHex))?;
+        action.tokens.push(share_idx);
     }
     Some(MoveCandidate {
         node_idx,

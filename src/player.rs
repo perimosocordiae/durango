@@ -195,7 +195,7 @@ impl Player {
         format!(
             "P{idx}{:?}: hand={:?}, deck={}, played={}, discard={}, can_buy={}",
             self.position,
-            &self.hand,
+            self.hand,
             self.deck.len(),
             self.played.len(),
             self.discard.len(),

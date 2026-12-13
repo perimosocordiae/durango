@@ -81,7 +81,7 @@ fn run_game(args: &Args, rng: &mut impl Rng) -> Option<RunInfo> {
             ais[g.curr_player_idx].choose_action(&g, rng)
         };
         if !args.quiet {
-            println!(" action: {:?}", &act);
+            println!(" action: {:?}", act);
         }
         match g.process_action(&act, rng) {
             Ok(ActionOutcome::GameOver) => {
@@ -112,8 +112,8 @@ fn run_game(args: &Args, rng: &mut impl Rng) -> Option<RunInfo> {
     }
     println!("Ran out of actions on {}", args.preset);
     println!("Player states:");
-    for i in 0..args.players {
-        println!(" - {}", g.players[i].debug_str(i));
+    for (i, player) in g.players.iter().enumerate() {
+        println!(" - {}", player.debug_str(i));
     }
     println!("Scores: {:?}\n", g.player_scores());
     None
