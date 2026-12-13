@@ -99,6 +99,14 @@ pub enum Terrain {
     Cave,    // Get a bonus
 }
 impl Terrain {
+    pub(crate) fn move_index(&self) -> Option<usize> {
+        match self {
+            Terrain::Jungle => Some(0),
+            Terrain::Desert => Some(1),
+            Terrain::Water => Some(2),
+            _ => None,
+        }
+    }
     fn as_u8(&self) -> u8 {
         match self {
             Terrain::Invalid => 0,
@@ -153,6 +161,14 @@ impl BonusToken {
         match self {
             BonusToken::Desert(v) => *v * 2,
             _ => 0,
+        }
+    }
+    pub(crate) fn movement(&self) -> Option<(usize, u8)> {
+        match *self {
+            BonusToken::Jungle(v) => Some((0, v)),
+            BonusToken::Desert(v) => Some((1, v)),
+            BonusToken::Water(v) => Some((2, v)),
+            _ => None,
         }
     }
 }
@@ -397,6 +413,13 @@ impl HexMap {
                 ));
             }
         }
+        Self::from_nodes(nodes, (layout.len() - 1) as u8)
+    }
+
+    pub(crate) fn from_nodes(
+        mut nodes: Vec<(AxialCoord, Node)>,
+        finish_idx: u8,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         nodes.sort_unstable_by_key(|(coord, _)| *coord);
         // Check if any two nodes overlap.
         for w in nodes.windows(2) {
@@ -404,13 +427,33 @@ impl HexMap {
                 return Err(format!("Overlapping nodes at {:?}", w[0].0).into());
             }
         }
-        let finish_idx = (layout.len() - 1) as u8;
         Ok(HexMap {
             qs: nodes.iter().map(|(coord, _)| coord.q).collect(),
             rs: nodes.iter().map(|(coord, _)| coord.r).collect(),
             nodes: nodes.into_iter().map(|(_, node)| node).collect(),
             finish_idx,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_test_nodes(
+        spec: &[(i32, i32, Terrain, u8, u8)],
+        finish_idx: u8,
+    ) -> Self {
+        let nodes = spec
+            .iter()
+            .map(|&(q, r, terrain, cost, board_idx)| {
+                (
+                    AxialCoord { q, r },
+                    Node {
+                        terrain,
+                        cost,
+                        board_idx,
+                    },
+                )
+            })
+            .collect();
+        Self::from_nodes(nodes, finish_idx).unwrap()
     }
     /// Create a map from a named layout.
     pub fn create_named(

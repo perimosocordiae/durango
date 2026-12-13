@@ -150,6 +150,10 @@ impl Player {
             + self.discard.len()
     }
 
+    pub(crate) fn token_index(&self, token: BonusToken) -> Option<usize> {
+        self.tokens.iter().position(|&t| t == token)
+    }
+
     pub fn deck_size(&self) -> usize {
         self.deck.len()
     }

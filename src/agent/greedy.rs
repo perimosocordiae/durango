@@ -54,50 +54,14 @@ impl Agent for GreedyAgent {
         }
 
         // Try to move as close to the finish as possible.
-        let my_board_idx =
-            game.map.node_at_idx(my_idx).unwrap().board_idx as usize;
-        // Deduplicate identical cards in hand before running BFS.
-        let mut uniq_hand: Vec<_> =
-            me.hand.iter().enumerate().map(|(i, c)| (c, i)).collect();
-        uniq_hand.sort_unstable();
-        uniq_hand.dedup_by(|a, b| a.0 == b.0);
-        // Start with multi-card moves (single-tile only).
-        let moves = game
-            .graph
-            .neighbor_indices(my_idx)
-            .filter_map(|(nbr_idx, dir)| {
-                single_step_move_for_node(
-                    my_idx,
-                    nbr_idx,
-                    dir,
-                    game,
-                    my_board_idx,
-                    false,
-                )
-            })
-            // Look at all one-card moves.
-            .chain(
-                uniq_hand
-                    .into_iter()
-                    .filter_map(|(_, i)| {
-                        all_moves_for_item(MoveIndex::Card(i), game, my_idx)
-                    })
-                    .flatten(),
-            )
-            // Also consider any token-only moves.
-            .chain(
-                (0..me.tokens.len())
-                    .filter_map(|i| {
-                        all_moves_for_item(MoveIndex::Token(i), game, my_idx)
-                    })
-                    .flatten(),
-            );
         // TODO: score moves by some heuristic function instead of just distance
         // to the finish. Account for value of cards used, etc.
         let dists = &game.graph.dists;
-        let best_move = moves.min_by_key(|cand| {
-            dists[cand.node_idx] - (cand.num_barriers * 10) as i32
-        });
+        let best_move = all_move_candidates(game, false)
+            .into_iter()
+            .min_by_key(|cand| {
+                dists[cand.node_idx] - (cand.num_barriers * 10) as i32
+            });
         if let Some(cand) = &best_move
             && (dists[cand.node_idx] < dists[my_idx] || cand.num_barriers > 0)
         {
@@ -115,11 +79,7 @@ impl Agent for GreedyAgent {
         }
 
         // If we can replace our hand with new cards, do so.
-        if let Some(idx) = me
-            .tokens
-            .iter()
-            .position(|t| matches!(t, BonusToken::ReplaceHand))
-        {
+        if let Some(idx) = me.token_index(BonusToken::ReplaceHand) {
             return PlayerAction::Draw(DrawAction {
                 card: None,
                 token: Some(idx),
@@ -160,28 +120,16 @@ fn choose_most_expensive_buy(
 mod tests {
     use super::*;
     use crate::cards::Card;
-    use crate::data::{AxialCoord, Barrier, HexDirection, HexMap, Node};
+    use crate::data::{AxialCoord, Barrier, HexDirection, HexMap};
     use crate::player::Player;
 
     #[test]
     fn test_greedy_prefers_discarding_explorer_over_native_on_swamp() {
         let rng = &mut rand::rng();
-        let j1 = serde_json::to_string(&Node {
-            terrain: Terrain::Jungle,
-            cost: 1,
-            board_idx: 0,
-        })
-        .unwrap();
-        let s1 = serde_json::to_string(&Node {
-            terrain: Terrain::Swamp,
-            cost: 1,
-            board_idx: 1,
-        })
-        .unwrap();
-        let map: HexMap = serde_json::from_str(&format!(
-            r#"{{"qs":[0,1],"rs":[0,0],"nodes":[{j1},{s1}],"finish_idx":1}}"#
-        ))
-        .unwrap();
+        let map = HexMap::from_test_nodes(
+            &[(0, 0, Terrain::Jungle, 1, 0), (1, 0, Terrain::Swamp, 1, 1)],
+            1,
+        );
         let native = Card {
             movement: [0, 0, 0],
             single_use: false,
@@ -205,22 +153,13 @@ mod tests {
 
     #[test]
     fn test_greedy_does_not_trash_below_four_cards_on_village() {
-        let j1 = serde_json::to_string(&Node {
-            terrain: Terrain::Jungle,
-            cost: 1,
-            board_idx: 0,
-        })
-        .unwrap();
-        let v1 = serde_json::to_string(&Node {
-            terrain: Terrain::Village,
-            cost: 1,
-            board_idx: 1,
-        })
-        .unwrap();
-        let map: HexMap = serde_json::from_str(&format!(
-            r#"{{"qs":[0,1],"rs":[0,0],"nodes":[{j1},{v1}],"finish_idx":1}}"#
-        ))
-        .unwrap();
+        let map = HexMap::from_test_nodes(
+            &[
+                (0, 0, Terrain::Jungle, 1, 0),
+                (1, 0, Terrain::Village, 1, 1),
+            ],
+            1,
+        );
         let mut p =
             Player::from_parts(AxialCoord { q: 0, r: 0 }, vec![], vec![]);
         p.hand = vec![
@@ -246,22 +185,13 @@ mod tests {
     #[test]
     fn test_greedy_swamp_barrier_candidate_keeps_current_node_idx() {
         let rng = &mut rand::rng();
-        let j1 = serde_json::to_string(&Node {
-            terrain: Terrain::Jungle,
-            cost: 1,
-            board_idx: 0,
-        })
-        .unwrap();
-        let inv = serde_json::to_string(&Node {
-            terrain: Terrain::Invalid,
-            cost: 99,
-            board_idx: 1,
-        })
-        .unwrap();
-        let map: HexMap = serde_json::from_str(&format!(
-            r#"{{"qs":[0,1],"rs":[0,0],"nodes":[{j1},{inv}],"finish_idx":2}}"#
-        ))
-        .unwrap();
+        let map = HexMap::from_test_nodes(
+            &[
+                (0, 0, Terrain::Jungle, 1, 0),
+                (1, 0, Terrain::Invalid, 99, 1),
+            ],
+            2,
+        );
         let mut p = Player::new(AxialCoord { q: 0, r: 0 }, rng);
         p.hand = vec![Card::explorer()];
         let mut game = GameState::from_parts(map, vec![p], 0);

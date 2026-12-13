@@ -19,10 +19,10 @@ pub fn create_agent_by_index(difficulty: usize) -> Box<dyn Agent + Send> {
         // Very simple heuristics.
         1 => Box::<greedy::GreedyAgent>::default(),
         // Plans out all moves in a single turn.
-        2 => Box::new(turn_planner::StaticDistanceTurnPlanner::new(0)),
-        3 => Box::new(turn_planner::StaticDistanceTurnPlanner::new(1)),
-        4 => Box::new(turn_planner::StaticDistanceTurnPlanner::new(2)),
+        2 => Box::new(turn_planner::TurnPlanner::static_distance(0)),
+        3 => Box::new(turn_planner::TurnPlanner::static_distance(1)),
+        4 => Box::new(turn_planner::TurnPlanner::static_distance(2)),
         // Considers upcoming terrain when planning.
-        _ => Box::<turn_planner::DynamicCostTurnPlanner>::default(),
+        _ => Box::new(turn_planner::TurnPlanner::dynamic_cost()),
     }
 }

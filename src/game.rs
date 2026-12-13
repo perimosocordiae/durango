@@ -247,6 +247,10 @@ impl GameState {
         &self.players[self.curr_player_idx]
     }
 
+    fn curr_player_mut(&mut self) -> &mut Player {
+        &mut self.players[self.curr_player_idx]
+    }
+
     /// How many players are in the game.
     pub fn num_players(&self) -> usize {
         self.players.len()
@@ -329,7 +333,7 @@ impl GameState {
                     self.curr_player().hand.len(),
                     "card",
                 )?;
-                self.players[self.curr_player_idx].discard_cards(cards);
+                self.curr_player_mut().discard_cards(cards);
                 Ok(ActionOutcome::Ok)
             }
             PlayerAction::Draw(_) | PlayerAction::FinishTurn => {
@@ -350,7 +354,7 @@ impl GameState {
                 Ok(ActionOutcome::Ok)
             }
             PlayerAction::FinishTurn => {
-                self.players[self.curr_player_idx].finish_turn(rng);
+                self.curr_player_mut().finish_turn(rng);
                 self.curr_player_idx += 1;
                 if self.curr_player_idx == self.players.len() {
                     self.round_idx += 1;
@@ -379,11 +383,28 @@ impl GameState {
     pub fn all_buyable_cards(
         &self,
     ) -> Box<dyn Iterator<Item = &BuyableCard> + '_> {
-        if self.has_open_shop() {
-            Box::new(self.shop.iter().chain(self.storage.iter()))
+        Box::new(self.buyable_cards(self.has_open_shop()).map(|(_, c)| c))
+    }
+
+    pub(crate) fn buyable_cards(
+        &self,
+        include_storage: bool,
+    ) -> impl Iterator<Item = (BuyIndex, &BuyableCard)> {
+        let storage = if include_storage {
+            &self.storage[..]
         } else {
-            Box::new(self.shop.iter())
-        }
+            &[]
+        };
+        self.shop
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (BuyIndex::Shop(i), c))
+            .chain(
+                storage
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| (BuyIndex::Storage(i), c)),
+            )
     }
 
     fn handle_buy(&mut self, buy: &BuyCardAction) -> Result<(), String> {
@@ -483,7 +504,7 @@ impl GameState {
             take_card(&mut self.shop, shop_idx);
         }
         // Add the newly-bought card to the player's discard pile.
-        let p = &mut self.players[self.curr_player_idx];
+        let p = self.curr_player_mut();
         p.discard.push(card);
         // Move non-single-use paid cards to played, and remove all paid cards
         // from hand (effectively trashing the single-use ones).
@@ -516,328 +537,304 @@ impl GameState {
         let player = self.curr_player();
         validate_unique_indices(&mv.cards, player.hand.len(), "card")?;
         validate_unique_indices(&mv.tokens, player.tokens.len(), "token")?;
-        let tokens = &player.tokens;
-        for &idx in &mv.tokens {
-            match tokens[idx] {
-                BonusToken::ReplaceHand => {
-                    return Err("Cannot move while replacing hand".into());
+        let has_share_hex = mv
+            .tokens
+            .iter()
+            .any(|&i| player.tokens[i] == BonusToken::ShareHex);
+
+        match self.trace_move_path(&mv.path, has_share_hex)? {
+            TracedPath::Cave(cave_pos) => {
+                if !mv.cards.is_empty() {
+                    return Err("Cannot use cards to visit a cave".into());
                 }
-                BonusToken::DrawCard => {
-                    return Err("Cannot move while drawing cards".into());
+                if !mv.tokens.is_empty() {
+                    return Err("Cannot use tokens to visit a cave".into());
                 }
-                BonusToken::TrashCard => {
-                    return Err("Cannot move while trashing cards".into());
+                if self.curr_player().visited_caves.contains(&cave_pos) {
+                    return Err(
+                        "Already visited this cave, must move away before returning"
+                            .into(),
+                    );
                 }
-                _ => {}
+                self.give_bonus(cave_pos)?;
+                Ok(Vec::new())
+            }
+            TracedPath::Step {
+                dest,
+                moved_positions,
+                mut broken_barriers,
+                cost,
+            } => {
+                let trash_cards =
+                    self.validate_move_payment(mv, cost, &broken_barriers)?;
+                // Update player position, cards, caves, tokens, and barriers.
+                let player = self.curr_player_mut();
+                player.position = dest;
+                if trash_cards {
+                    player.trash_cards(&mv.cards);
+                } else {
+                    player.mark_played(&mv.cards);
+                }
+                player
+                    .visited_caves
+                    .retain(|&cave_pos| dest.is_adjacent(cave_pos));
+                player.trash_tokens(&mv.tokens);
+                broken_barriers.sort_unstable_by(|a, b| b.cmp(a));
+                for idx in broken_barriers {
+                    let barrier = self.barriers.swap_remove(idx);
+                    self.curr_player_mut().broken_barriers.push(
+                        data::BrokenBarrier {
+                            terrain: barrier.terrain,
+                            cost: barrier.cost,
+                        },
+                    );
+                }
+                Ok(moved_positions)
             }
         }
-        let mut pos = player.position;
+    }
+
+    fn trace_move_path(
+        &self,
+        path: &[HexDirection],
+        allow_occupied: bool,
+    ) -> Result<TracedPath, String> {
+        let mut pos = self.curr_player().position;
         let mut board_idx = self
             .map
             .node_at(pos)
             .ok_or::<String>("Invalid position".into())?
             .board_idx as usize;
-        let mut move_cost: [u8; 3] = [0, 0, 0];
-        let mut card_cost = 0;
+        let mut cost: Option<PathCost> = None;
         let mut broken_barriers: Vec<usize> = Vec::new();
-        let mut entered_village = false;
-        let mut visited_cave = None;
         let mut moved_positions: Vec<AxialCoord> = Vec::new();
-        for dir in &mv.path {
-            let mut next_pos = dir.neighbor_coord(pos);
-            if let Some(next_node) = self.map.node_at(next_pos) {
-                // Check for barriers first, as these act like pseudo-nodes.
-                let next_board_idx = next_node.board_idx as usize;
-                if let Some(barrier_idx) =
-                    self.barrier_index(board_idx, next_board_idx)
-                    && !broken_barriers.contains(&barrier_idx)
-                {
-                    let bar = &self.barriers[barrier_idx];
-                    match bar.terrain {
-                        Terrain::Jungle => move_cost[0] += bar.cost,
-                        Terrain::Desert => move_cost[1] += bar.cost,
-                        Terrain::Water => move_cost[2] += bar.cost,
-                        Terrain::Swamp => card_cost += bar.cost,
-                        _ => {
-                            return Err(format!("Invalid barrier: {bar:?}",));
-                        }
-                    }
-                    broken_barriers.push(barrier_idx);
-                } else {
-                    // Regular movement onto the next node.
-                    match next_node.terrain {
-                        Terrain::Jungle => move_cost[0] += next_node.cost,
-                        Terrain::Desert => move_cost[1] += next_node.cost,
-                        Terrain::Water => move_cost[2] += next_node.cost,
-                        Terrain::Invalid => {
-                            return Err(format!(
-                                "Cannot move onto invalid terrain {:?}",
-                                next_pos
-                            ));
-                        }
-                        Terrain::Cave => {
-                            visited_cave = Some(next_pos);
-                            next_pos = pos;
-                        }
-                        Terrain::Swamp => card_cost += next_node.cost,
-                        Terrain::Village => {
-                            card_cost += next_node.cost;
-                            entered_village = true;
-                        }
-                    }
-                    if visited_cave.is_none()
-                        && self.is_occupied(next_pos)
-                        && !mv
-                            .tokens
-                            .iter()
-                            .any(|&i| matches!(tokens[i], BonusToken::ShareHex))
-                    {
+
+        for dir in path {
+            let next_pos = dir.neighbor_coord(pos);
+            let next_node = self
+                .map
+                .node_at(next_pos)
+                .ok_or_else(|| format!("No node at position {next_pos:?}"))?;
+            let next_board_idx = next_node.board_idx as usize;
+
+            if let Some(barrier_idx) =
+                self.barrier_index(board_idx, next_board_idx)
+                && !broken_barriers.contains(&barrier_idx)
+            {
+                let bar = &self.barriers[barrier_idx];
+                if let Some(t) = bar.terrain.move_index() {
+                    add_movement_cost(&mut cost, t, bar.cost)?;
+                } else if bar.terrain == Terrain::Swamp {
+                    if path.len() != 1 {
                         return Err(format!(
-                            "Cannot move to occupied node {:?}",
-                            next_pos
+                            "Can only move one step when discarding/trashing cards, got {}",
+                            path.len()
                         ));
                     }
-                    if visited_cave.is_none() {
-                        moved_positions.push(next_pos);
-                    }
-                    pos = next_pos;
+                    cost = Some(PathCost::Cards {
+                        count: bar.cost,
+                        trash: false,
+                    });
+                } else {
+                    return Err(format!("Invalid barrier: {bar:?}"));
                 }
-                board_idx = next_board_idx;
+                broken_barriers.push(barrier_idx);
             } else {
-                return Err(format!("No node at position {:?}", next_pos));
-            }
-        }
-
-        // Validate cave visit (doesn't update player position or cards).
-        if let Some(cave_pos) = visited_cave {
-            if mv.path.len() != 1 {
-                return Err("Can only visit adjacent caves".to_string());
-            }
-            if !mv.cards.is_empty() {
-                return Err("Cannot use cards to visit a cave".to_string());
-            }
-            if !mv.tokens.is_empty() {
-                return Err("Cannot use tokens to visit a cave".to_string());
-            }
-            if self.curr_player().visited_caves.contains(&cave_pos) {
-                return Err("Already visited this cave, must move away before returning".into());
-            }
-            self.give_bonus(cave_pos)?;
-            return Ok(moved_positions);
-        }
-
-        // Handle cards/tokens that provide a free move.
-        let path_len = mv.path.len();
-        if mv.is_free_move(self.curr_player()) {
-            if path_len != 1 {
-                return Err(format!(
-                    "Only one step allowed for free movement, got {path_len}"
-                ));
-            }
-            card_cost = 0;
-            move_cost = [0, 0, 0];
-            if let Some(&barrier_idx) = broken_barriers.first() {
-                let barrier = &self.barriers[barrier_idx];
-                match barrier.terrain {
-                    // Movement-based barriers cannot be broken with a free move.
-                    Terrain::Jungle | Terrain::Desert | Terrain::Water => {
-                        return Err(
-                            "Cannot break barriers with a free move".into()
-                        );
+                match next_node.terrain {
+                    Terrain::Invalid => {
+                        return Err(format!(
+                            "Cannot move onto invalid terrain {next_pos:?}"
+                        ));
                     }
-                    // Swamp barriers still require the card cost.
-                    Terrain::Swamp => {
-                        card_cost = barrier.cost;
+                    Terrain::Cave => {
+                        if path.len() != 1 {
+                            return Err("Can only visit adjacent caves".into());
+                        }
+                        return Ok(TracedPath::Cave(next_pos));
                     }
-                    _ => {
-                        return Err(format!("Invalid barrier: {barrier:?}"));
+                    Terrain::Swamp | Terrain::Village => {
+                        if path.len() != 1 {
+                            return Err(format!(
+                                "Can only move one step when discarding/trashing cards, got {}",
+                                path.len()
+                            ));
+                        }
+                        cost = Some(PathCost::Cards {
+                            count: next_node.cost,
+                            trash: next_node.terrain == Terrain::Village,
+                        });
+                    }
+                    terrain => {
+                        let t = terrain.move_index().unwrap();
+                        add_movement_cost(&mut cost, t, next_node.cost)?;
                     }
                 }
+                if self.is_occupied(next_pos) && !allow_occupied {
+                    return Err(format!(
+                        "Cannot move to occupied node {next_pos:?}"
+                    ));
+                }
+                moved_positions.push(next_pos);
+                pos = next_pos;
             }
+            board_idx = next_board_idx;
         }
 
-        let mut is_single_use = false;
-        if card_cost > 0 {
-            // Validate discarding / trashing cards.
-            if path_len != 1 {
-                return Err(format!(
-                    "Can only move one step when discarding/trashing cards, got {path_len}",
-                ));
-            }
-            if mv.cards.len() != card_cost as usize {
-                return Err(format!(
-                    "Need {} cards to discard/trash, but got {}",
-                    card_cost,
-                    mv.cards.len()
-                ));
-            }
-            // Check that no invalid tokens are being used.
-            if mv.tokens.len() > 1
-                || (mv.tokens.len() == 1
-                    && !matches!(tokens[mv.tokens[0]], BonusToken::ShareHex))
-            {
-                return Err(
-                    "Only the ShareHex token can be used when discarding/trashing cards".into()
-                );
-            }
-        } else {
-            // Validate normal movement.
-            let total_cost: u8 = move_cost.iter().sum();
-            let max_cost: u8 = *move_cost.iter().max().unwrap();
-            if total_cost != max_cost {
-                return Err(format!(
-                    "Path must contain a single movement type, got J={}, D={}, W={}",
-                    move_cost[0], move_cost[1], move_cost[2]
-                ));
-            }
-            let hand = &self.curr_player().hand;
+        Ok(TracedPath::Step {
+            dest: pos,
+            moved_positions,
+            broken_barriers,
+            cost: cost.expect("non-empty path always sets cost"),
+        })
+    }
 
-            // Card movement.
-            if !mv.cards.is_empty() {
-                if mv.cards.len() != 1 {
+    fn validate_move_payment(
+        &self,
+        mv: &MoveAction,
+        mut cost: PathCost,
+        broken_barriers: &[usize],
+    ) -> Result<bool, String> {
+        let player = self.curr_player();
+        let hand = &player.hand;
+        let tokens = &player.tokens;
+
+        if mv.is_free_move(player) {
+            if mv.path.len() != 1 {
+                return Err(format!(
+                    "Only one step allowed for free movement, got {}",
+                    mv.path.len()
+                ));
+            }
+            cost = match broken_barriers.first() {
+                None => PathCost::Movement {
+                    terrain_idx: 0,
+                    amount: 0,
+                },
+                Some(&barrier_idx) => {
+                    let barrier = &self.barriers[barrier_idx];
+                    match barrier.terrain {
+                        Terrain::Jungle | Terrain::Desert | Terrain::Water => {
+                            return Err(
+                                "Cannot break barriers with a free move".into(),
+                            );
+                        }
+                        Terrain::Swamp => PathCost::Cards {
+                            count: barrier.cost,
+                            trash: false,
+                        },
+                        _ => {
+                            return Err(format!(
+                                "Invalid barrier: {barrier:?}"
+                            ));
+                        }
+                    }
+                }
+            };
+        }
+
+        match cost {
+            PathCost::Cards { count, trash } => {
+                if mv.cards.len() != count as usize {
                     return Err(format!(
-                        "Must use a single card to move, got {}",
+                        "Need {count} cards to discard/trash, but got {}",
                         mv.cards.len()
                     ));
                 }
-                for &i in &mv.tokens {
-                    if !matches!(
-                        tokens[i],
-                        BonusToken::ShareHex
-                            | BonusToken::SwapSymbol
-                            | BonusToken::DoubleUse
-                    ) {
-                        return Err(format!(
-                            "Cannot combine token {:?} with card movement",
-                            tokens[i]
-                        ));
-                    }
-                }
-                let card = &hand[mv.cards[0]];
-                // Ensure we have enough movement of the required type.
-                if mv
-                    .tokens
-                    .iter()
-                    .any(|&i| matches!(tokens[i], BonusToken::SwapSymbol))
+                if mv.tokens.len() > 1
+                    || (mv.tokens.len() == 1
+                        && tokens[mv.tokens[0]] != BonusToken::ShareHex)
                 {
-                    let m = *card.movement.iter().max().unwrap();
-                    if m < max_cost {
-                        return Err(format!(
-                            "Need {max_cost}+ movement, but card {card:?} can only move {m}",
-                        ));
-                    }
-                } else {
-                    for (i, move_type) in MOVE_TYPES.iter().enumerate() {
-                        if move_cost[i] > card.movement[i] {
-                            return Err(format!(
-                                "Need {}+ {} movement, but card {:?} has {}",
-                                move_cost[i], move_type, card, card.movement[i]
-                            ));
-                        }
-                    }
-                }
-                // Check for single-use card, unless we're using a DoubleUse token.
-                is_single_use = card.single_use
-                    && !mv
-                        .tokens
-                        .iter()
-                        .any(|&i| matches!(tokens[i], BonusToken::DoubleUse));
-            } else if !mv.tokens.is_empty() {
-                // Token-only movement.
-                let mut num_share_hex = 0;
-                for &i in &mv.tokens {
-                    match &tokens[i] {
-                        BonusToken::Jungle(m) => {
-                            if move_cost[0] > *m
-                                || move_cost[1] > 0
-                                || move_cost[2] > 0
-                            {
-                                return Err(format!(
-                                    "Cannot cover move cost {:?} with Jungle({m}) token",
-                                    move_cost
-                                ));
-                            }
-                        }
-                        BonusToken::Desert(m) => {
-                            if move_cost[1] > *m
-                                || move_cost[0] > 0
-                                || move_cost[2] > 0
-                            {
-                                return Err(format!(
-                                    "Cannot cover move cost {:?} with Desert({m}) token",
-                                    move_cost
-                                ));
-                            }
-                        }
-                        BonusToken::Water(m) => {
-                            if move_cost[2] > *m
-                                || move_cost[0] > 0
-                                || move_cost[1] > 0
-                            {
-                                return Err(format!(
-                                    "Cannot cover move cost {:?} with Water({m}) token",
-                                    move_cost
-                                ));
-                            }
-                        }
-                        BonusToken::FreeMove => {}
-                        BonusToken::ShareHex => {
-                            num_share_hex += 1;
-                        }
-                        BonusToken::SwapSymbol => {
-                            return Err(
-                                "Only cards can have their symbols swapped"
-                                    .into(),
-                            );
-                        }
-                        other => {
-                            return Err(format!(
-                                "Cannot use token {other:?} to move"
-                            ));
-                        }
-                    }
-                }
-                if num_share_hex > 1 {
                     return Err(
-                        "Can only use one ShareHex token per move".into()
+                        "Only the ShareHex token can be used when discarding/trashing cards"
+                            .into(),
                     );
                 }
-                let num_move_tokens = mv.tokens.len() - num_share_hex;
-                if num_move_tokens != 1 {
-                    return Err(format!(
-                        "Must use exactly one movement token to move, got {}",
-                        num_move_tokens
-                    ));
+                Ok(trash)
+            }
+            PathCost::Movement {
+                terrain_idx,
+                amount,
+            } => {
+                if !mv.cards.is_empty() {
+                    if mv.cards.len() != 1 {
+                        return Err(format!(
+                            "Must use a single card to move, got {}",
+                            mv.cards.len()
+                        ));
+                    }
+                    let mut has_swap = false;
+                    let mut has_double_use = false;
+                    for &i in &mv.tokens {
+                        match tokens[i] {
+                            BonusToken::ShareHex => {}
+                            BonusToken::SwapSymbol => has_swap = true,
+                            BonusToken::DoubleUse => has_double_use = true,
+                            other => {
+                                return Err(format!(
+                                    "Cannot combine token {other:?} with card movement"
+                                ));
+                            }
+                        }
+                    }
+                    let card = &hand[mv.cards[0]];
+                    let available = if has_swap {
+                        *card.movement.iter().max().unwrap()
+                    } else {
+                        card.movement[terrain_idx]
+                    };
+                    if amount > available {
+                        return Err(format!(
+                            "Need {amount}+ {} movement, but card {card:?} has {available}",
+                            MOVE_TYPES[terrain_idx]
+                        ));
+                    }
+                    Ok(card.single_use && !has_double_use)
+                } else if !mv.tokens.is_empty() {
+                    let mut num_share_hex = 0;
+                    for &i in &mv.tokens {
+                        match tokens[i] {
+                            BonusToken::FreeMove => {}
+                            BonusToken::ShareHex => num_share_hex += 1,
+                            BonusToken::SwapSymbol => {
+                                return Err(
+                                    "Only cards can have their symbols swapped"
+                                        .into(),
+                                );
+                            }
+                            tok => {
+                                let Some((t, m)) = tok.movement() else {
+                                    return Err(format!(
+                                        "Cannot use token {tok:?} to move"
+                                    ));
+                                };
+                                if amount > 0
+                                    && (t != terrain_idx || amount > m)
+                                {
+                                    return Err(format!(
+                                        "Need {amount}+ {} movement, cannot use token {tok:?}",
+                                        MOVE_TYPES[terrain_idx]
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    if num_share_hex > 1 {
+                        return Err(
+                            "Can only use one ShareHex token per move".into()
+                        );
+                    }
+                    let num_move_tokens = mv.tokens.len() - num_share_hex;
+                    if num_move_tokens != 1 {
+                        return Err(format!(
+                            "Must use exactly one movement token to move, got {num_move_tokens}"
+                        ));
+                    }
+                    Ok(false)
+                } else {
+                    Err("Must use cards or tokens to move".into())
                 }
-            } else {
-                return Err("Must use cards or tokens to move".into());
             }
         }
-
-        // Update the player's position and cards.
-        let player = &mut self.players[self.curr_player_idx];
-        player.position = pos;
-        if is_single_use || (card_cost > 0 && entered_village) {
-            player.trash_cards(&mv.cards);
-        } else {
-            player.mark_played(&mv.cards);
-        }
-        // Clear any visited caves that are no longer adjacent.
-        player
-            .visited_caves
-            .retain(|&cave_pos| pos.is_adjacent(cave_pos));
-        // Trash any used tokens.
-        player.trash_tokens(&mv.tokens);
-        // Remove broken barriers from the game (in reverse index order).
-        broken_barriers.sort_unstable_by(|a, b| b.cmp(a));
-        for idx in broken_barriers {
-            let barrier = self.barriers.swap_remove(idx);
-            player.broken_barriers.push(data::BrokenBarrier {
-                terrain: barrier.terrain,
-                cost: barrier.cost,
-            });
-        }
-        Ok(moved_positions)
     }
 
     fn handle_draw(
@@ -845,21 +842,33 @@ impl GameState {
         draw: &DrawAction,
         rng: &mut dyn rand::RngCore,
     ) -> Result<(), String> {
-        let hand = &self.curr_player().hand;
-        let hand_size = hand.len();
-        let tokens = &self.curr_player().tokens;
-        let num_tokens = tokens.len();
+        let p = self.curr_player_mut();
+        let hand_size = p.hand.len();
+        let num_tokens = p.tokens.len();
         if let Some(i) = draw.card {
-            let card = hand.get(i).ok_or(format!(
-                "Invalid card index {i}, given {hand_size} cards in hand"
-            ))?;
+            let card = *p.hand.get(i).ok_or_else(|| {
+                format!(
+                    "Invalid card index {i}, given {hand_size} cards in hand"
+                )
+            })?;
+            let (draw_n, trash_n) = match card.action {
+                Some(CardAction::Draw(n)) => (n, 0),
+                Some(CardAction::DrawAndTrash(n)) => (n, n),
+                _ => {
+                    return Err(format!(
+                        "Cannot use card {card:?} to draw more cards"
+                    ));
+                }
+            };
             let mut is_single_use = card.single_use;
             // Check for a DoubleUse token. Any other tokens are not allowed.
             if let Some(tidx) = draw.token {
-                let tok = tokens.get(tidx).ok_or(format!(
-                    "Invalid token index {tidx}, given {num_tokens} tokens"
-                ))?;
-                if matches!(tok, BonusToken::DoubleUse) {
+                let tok = *p.tokens.get(tidx).ok_or_else(|| {
+                    format!(
+                        "Invalid token index {tidx}, given {num_tokens} tokens"
+                    )
+                })?;
+                if tok == BonusToken::DoubleUse {
                     is_single_use = false;
                 } else {
                     return Err(format!(
@@ -867,53 +876,31 @@ impl GameState {
                     ));
                 }
             }
-            match card.action {
-                Some(CardAction::Draw(n)) => {
-                    self.players[self.curr_player_idx]
-                        .fill_hand(hand_size + n, rng);
-                }
-                Some(CardAction::DrawAndTrash(n)) => {
-                    self.players[self.curr_player_idx]
-                        .fill_hand(hand_size + n, rng);
-                    self.players[self.curr_player_idx].trashes += n;
-                }
-                _ => {
-                    return Err(format!(
-                        "Cannot use card {card:?} to draw more cards"
-                    ));
-                }
-            }
+            p.fill_hand(hand_size + draw_n, rng);
+            p.trashes += trash_n;
             if is_single_use {
-                self.players[self.curr_player_idx].trash_cards(&[i]);
+                p.trash_cards(&[i]);
             } else {
-                self.players[self.curr_player_idx].mark_played(&[i]);
+                p.mark_played(&[i]);
             }
             if let Some(tidx) = draw.token {
-                self.players[self.curr_player_idx].tokens.swap_remove(tidx);
+                p.tokens.swap_remove(tidx);
             }
         } else if let Some(i) = draw.token {
-            let tok = tokens.get(i).ok_or(format!(
-                "Invalid token index {i}, given {num_tokens} tokens"
-            ))?;
+            let tok = *p.tokens.get(i).ok_or_else(|| {
+                format!("Invalid token index {i}, given {num_tokens} tokens")
+            })?;
             match tok {
-                BonusToken::DrawCard => {
-                    self.players[self.curr_player_idx]
-                        .fill_hand(hand_size + 1, rng);
-                }
-                BonusToken::TrashCard => {
-                    self.players[self.curr_player_idx].trashes += 1;
-                }
-                BonusToken::ReplaceHand => {
-                    self.players[self.curr_player_idx].replace_hand(rng);
-                }
+                BonusToken::DrawCard => p.fill_hand(hand_size + 1, rng),
+                BonusToken::TrashCard => p.trashes += 1,
+                BonusToken::ReplaceHand => p.replace_hand(rng),
                 _ => {
                     return Err(format!(
                         "Cannot use token {tok:?} to draw cards"
                     ));
                 }
             }
-            // Remove the used token.
-            self.players[self.curr_player_idx].tokens.swap_remove(i);
+            p.tokens.swap_remove(i);
         } else {
             return Err(
                 "Must specify a card or token to use for drawing cards".into(),
@@ -932,8 +919,9 @@ impl GameState {
             ));
         }
         validate_unique_indices(trash, self.curr_player().hand.len(), "card")?;
-        self.players[self.curr_player_idx].trash_cards(trash);
-        self.players[self.curr_player_idx].trashes -= num_to_trash;
+        let p = self.curr_player_mut();
+        p.trash_cards(trash);
+        p.trashes -= num_to_trash;
         Ok(())
     }
 
@@ -961,8 +949,9 @@ impl GameState {
         let tok = tokens
             .pop()
             .ok_or(format!("No bonus tokens remaining in cave at {pos:?}"))?;
-        self.players[self.curr_player_idx].tokens.push(tok);
-        self.players[self.curr_player_idx].visited_caves.push(pos);
+        let p = self.curr_player_mut();
+        p.tokens.push(tok);
+        p.visited_caves.push(pos);
         Ok(())
     }
 
@@ -986,6 +975,54 @@ impl GameState {
         self.barriers
             .iter()
             .position(|b| b.from_board == from_board && b.to_board == to_board)
+    }
+}
+
+enum PathCost {
+    Movement { terrain_idx: usize, amount: u8 },
+    Cards { count: u8, trash: bool },
+}
+
+enum TracedPath {
+    Cave(AxialCoord),
+    Step {
+        dest: AxialCoord,
+        moved_positions: Vec<AxialCoord>,
+        broken_barriers: Vec<usize>,
+        cost: PathCost,
+    },
+}
+
+fn add_movement_cost(
+    cost: &mut Option<PathCost>,
+    terrain_idx: usize,
+    amount: u8,
+) -> Result<(), String> {
+    match cost {
+        None => {
+            *cost = Some(PathCost::Movement {
+                terrain_idx,
+                amount,
+            });
+            Ok(())
+        }
+        Some(PathCost::Movement {
+            terrain_idx: prev_t,
+            amount: total,
+        }) if *prev_t == terrain_idx => {
+            *total += amount;
+            Ok(())
+        }
+        Some(PathCost::Movement {
+            terrain_idx: prev_t,
+            ..
+        }) => Err(format!(
+            "Path must contain a single movement type, mixed {} and {}",
+            MOVE_TYPES[*prev_t], MOVE_TYPES[terrain_idx]
+        )),
+        Some(PathCost::Cards { .. }) => {
+            Err("Can only move one step when discarding/trashing cards".into())
+        }
     }
 }
 
@@ -1157,23 +1194,10 @@ mod tests {
     #[test]
     fn move_with_mismatched_terrain_token_rejected() {
         let rng = &mut rand::rng();
-        // (0,0) Jungle(1), (1,0) Water(2)
-        let j1 = serde_json::to_string(&Node {
-            terrain: Terrain::Jungle,
-            cost: 1,
-            board_idx: 0,
-        })
-        .unwrap();
-        let w2 = serde_json::to_string(&Node {
-            terrain: Terrain::Water,
-            cost: 2,
-            board_idx: 1,
-        })
-        .unwrap();
-        let map: HexMap = serde_json::from_str(&format!(
-            r#"{{"qs":[0,1],"rs":[0,0],"nodes":[{j1},{w2}],"finish_idx":1}}"#
-        ))
-        .unwrap();
+        let map = HexMap::from_test_nodes(
+            &[(0, 0, Terrain::Jungle, 1, 0), (1, 0, Terrain::Water, 2, 1)],
+            1,
+        );
         let mut p = Player::new(AxialCoord { q: 0, r: 0 }, rng);
         p.tokens = vec![BonusToken::Jungle(1)];
         let mut game = GameState::from_parts(map, vec![p], 0);
@@ -1188,22 +1212,13 @@ mod tests {
     fn swamp_barrier_from_village_does_not_trash_cards() {
         use crate::cards::Card;
         let rng = &mut rand::rng();
-        let v1 = serde_json::to_string(&Node {
-            terrain: Terrain::Village,
-            cost: 1,
-            board_idx: 0,
-        })
-        .unwrap();
-        let j1 = serde_json::to_string(&Node {
-            terrain: Terrain::Jungle,
-            cost: 1,
-            board_idx: 1,
-        })
-        .unwrap();
-        let map: HexMap = serde_json::from_str(&format!(
-            r#"{{"qs":[0,1],"rs":[0,0],"nodes":[{v1},{j1}],"finish_idx":1}}"#
-        ))
-        .unwrap();
+        let map = HexMap::from_test_nodes(
+            &[
+                (0, 0, Terrain::Village, 1, 0),
+                (1, 0, Terrain::Jungle, 1, 1),
+            ],
+            1,
+        );
         let mut p = Player::new(AxialCoord { q: 0, r: 0 }, rng);
         p.hand = vec![Card::explorer()];
         let mut game = GameState::from_parts(map, vec![p], 0);
@@ -1227,23 +1242,16 @@ mod tests {
     fn move_barrier_reentry_and_double_barrier() {
         use crate::cards::Card;
         let rng = &mut rand::rng();
-        let enc = |board_idx| {
-            serde_json::to_string(&Node {
-                terrain: Terrain::Jungle,
-                cost: 1,
-                board_idx,
-            })
-            .unwrap()
-        };
         // Re-entry test: A(0,0) b0, C(0,1) b0, B(1,0) b1, D(1,1) b1
-        let map: HexMap = serde_json::from_str(&format!(
-            r#"{{"qs":[0,0,1,1],"rs":[0,1,0,1],"nodes":[{},{},{},{}],"finish_idx":2}}"#,
-            enc(0),
-            enc(0),
-            enc(1),
-            enc(1)
-        ))
-        .unwrap();
+        let map = HexMap::from_test_nodes(
+            &[
+                (0, 0, Terrain::Jungle, 1, 0),
+                (0, 1, Terrain::Jungle, 1, 0),
+                (1, 0, Terrain::Jungle, 1, 1),
+                (1, 1, Terrain::Jungle, 1, 1),
+            ],
+            2,
+        );
         let mut p = Player::new(AxialCoord { q: 0, r: 0 }, rng);
         p.hand = vec![Card {
             movement: [3, 0, 0],
@@ -1271,13 +1279,14 @@ mod tests {
         assert!(game.barriers.is_empty());
 
         // Double barrier test: A(0,0) b0 | B(1,0) b1 | C(2,0) b2
-        let map2: HexMap = serde_json::from_str(&format!(
-            r#"{{"qs":[0,1,2],"rs":[0,0,0],"nodes":[{},{},{}],"finish_idx":3}}"#,
-            enc(0),
-            enc(1),
-            enc(2)
-        ))
-        .unwrap();
+        let map2 = HexMap::from_test_nodes(
+            &[
+                (0, 0, Terrain::Jungle, 1, 0),
+                (1, 0, Terrain::Jungle, 1, 1),
+                (2, 0, Terrain::Jungle, 1, 2),
+            ],
+            3,
+        );
         let mut p2 = Player::new(AxialCoord { q: 0, r: 0 }, rng);
         p2.hand = vec![Card {
             movement: [4, 0, 0],
