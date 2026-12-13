@@ -8,13 +8,108 @@ use crate::data::{AxialCoord, Barrier, BonusToken, Node, Terrain};
 use crate::game::{DrawAction, GameState, MoveAction, PlayerAction};
 use crate::player::Player;
 
+/// Distinct strategic biases built on top of `DynamicCostScorer`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Personality {
+    /// Default all-around strong planner.
+    Balanced,
+    /// Actively parks on choke points and forward hexes ahead of opponents.
+    Blocker,
+    /// Pushes for an early lead, burning tokens/single-use cards and barriers.
+    Racer,
+    /// Routes through Villages and buys trash cards to trim the deck toward 4.
+    Trasher,
+    /// Plays patiently early to pool gold and buy expensive powerhouse cards.
+    Banker,
+    /// Detours toward caves to collect and combo bonus tokens.
+    Spelunker,
+}
+
+#[derive(Clone, Copy)]
+struct PersonalityBias {
+    dist_weight: f64,
+    early_dist_scale: f64,
+    early_hex_rush: f64,
+    early_buy_penalty: f64,
+    hoard_scale: f64,
+    barrier_bonus: f64,
+    block_scale: f64,
+    village_per_card: f64,
+    slim_deck_scale: f64,
+    trash_card_weight: f64,
+    early_gold_scale: f64,
+    hold_early_gold: bool,
+    cave_scale: f64,
+}
+
+impl PersonalityBias {
+    fn for_personality(p: Personality) -> Self {
+        let base = Self {
+            dist_weight: 1.0,
+            early_dist_scale: 1.0,
+            early_hex_rush: 0.0,
+            early_buy_penalty: 0.0,
+            hoard_scale: 1.0,
+            barrier_bonus: 100.0,
+            block_scale: 0.0,
+            village_per_card: 0.9,
+            slim_deck_scale: 0.0,
+            trash_card_weight: 1.0,
+            early_gold_scale: 0.0,
+            hold_early_gold: false,
+            cave_scale: 0.0,
+        };
+        match p {
+            Personality::Balanced => base,
+            Personality::Blocker => Self {
+                block_scale: 1.0,
+                ..base
+            },
+            Personality::Racer => Self {
+                dist_weight: 1.25,
+                early_dist_scale: 1.2,
+                early_hex_rush: 4500.0,
+                early_buy_penalty: 6000.0,
+                hoard_scale: 0.3,
+                barrier_bonus: 900.0,
+                ..base
+            },
+            Personality::Trasher => Self {
+                village_per_card: 0.2,
+                slim_deck_scale: 1.0,
+                trash_card_weight: 2.2,
+                ..base
+            },
+            Personality::Banker => Self {
+                early_dist_scale: 0.3,
+                hoard_scale: 1.2,
+                early_gold_scale: 1.0,
+                hold_early_gold: true,
+                ..base
+            },
+            Personality::Spelunker => Self {
+                hoard_scale: 1.35,
+                cave_scale: 1.0,
+                ..base
+            },
+        }
+    }
+
+    fn effective_dist_weight(&self, round_idx: usize) -> f64 {
+        let t = (round_idx.min(5) as f64) / 5.0;
+        let early_mult =
+            self.early_dist_scale + (1.0 - self.early_dist_scale) * t;
+        self.dist_weight * early_mult
+    }
+}
+
 trait GameScorer {
     fn compute_dists(&self, game: &GameState) -> Vec<f64>;
     fn score_game_state(
         &self,
         game: &GameState,
         dists: &[f64],
-        terrains: [bool; 3],
+        ctx: &SearchContext,
         sprint: bool,
     ) -> f64;
     fn needs_dist_update(
@@ -25,6 +120,15 @@ trait GameScorer {
         prev_barriers: usize,
         next_barriers: usize,
     ) -> bool;
+    fn hold_early_gold(&self) -> bool {
+        false
+    }
+    fn uses_block_scores(&self) -> bool {
+        false
+    }
+    fn uses_cave_scores(&self) -> bool {
+        false
+    }
 }
 
 pub(super) struct TurnPlanner<S>(S);
@@ -36,8 +140,10 @@ impl TurnPlanner<StaticDistanceScorer> {
 }
 
 impl TurnPlanner<DynamicCostScorer> {
-    pub(super) fn dynamic_cost() -> Self {
-        Self(DynamicCostScorer)
+    pub(super) fn dynamic_cost(personality: Personality) -> Self {
+        Self(DynamicCostScorer {
+            bias: PersonalityBias::for_personality(personality),
+        })
     }
 }
 
@@ -82,7 +188,7 @@ impl GameScorer for StaticDistanceScorer {
         &self,
         game: &GameState,
         dists: &[f64],
-        _terrains: [bool; 3],
+        _ctx: &SearchContext,
         _sprint: bool,
     ) -> f64 {
         base_score(game, dists) + score_player_cards(game.curr_player())
@@ -125,7 +231,7 @@ struct TraversalCosts {
 }
 
 impl TraversalCosts {
-    fn from_player(player: &Player) -> Self {
+    fn from_player(player: &Player, bias: &PersonalityBias) -> Self {
         let mut capacity = [[0.0f64; 5]; 3];
         let mut deck_weight = 0.0f64;
         let mut extra_draws = 0.0f64;
@@ -164,7 +270,7 @@ impl TraversalCosts {
                 }
                 Some(CardAction::DrawAndTrash(n)) => {
                     extra_draws += w * (n.saturating_sub(1) as f64);
-                    future_trashes += w * (n as f64);
+                    future_trashes += w * (n as f64) * bias.trash_card_weight;
                 }
                 Some(CardAction::FreeBuy) => {
                     // Transmitter converts into a top-tier card from storage.
@@ -179,8 +285,8 @@ impl TraversalCosts {
         }
         // Account for future deck thinning from DrawAndTrash cards when deck has
         // excess starter cards.
-        let excess_cards = (num_cards.saturating_sub(5)) as f64;
-        let thinning = future_trashes.min(excess_cards * 0.5);
+        let excess_cards = (num_cards.saturating_sub(4)) as f64;
+        let thinning = future_trashes.min(excess_cards * 0.6);
         let eff_deck = (deck_weight - thinning * 0.6).max(1.0);
         let draw_mult = (1.0 + extra_draws / eff_deck.max(4.0)).min(2.5);
 
@@ -196,7 +302,11 @@ impl TraversalCosts {
                 movement[t][c] = inv_cap(capacity[t][c]);
             }
         }
-        let village_per_card = if num_cards > 6 { 0.9 } else { 1.4 };
+        let village_per_card = if num_cards > 4 {
+            bias.village_per_card
+        } else {
+            1.4
+        };
         Self {
             movement,
             swamp_per_card: 1.15,
@@ -245,7 +355,11 @@ fn token_score(token: BonusToken) -> f64 {
     }
 }
 
-fn hand_carryover_score(player: &Player, terrains: [bool; 3]) -> f64 {
+fn hand_carryover_score(
+    player: &Player,
+    terrains: [bool; 3],
+    save_early_gold: bool,
+) -> f64 {
     const MAX_KEEP: usize = 2;
     let mut top = [0.0f64; MAX_KEEP];
     for c in &player.hand {
@@ -254,7 +368,7 @@ fn hand_carryover_score(player: &Player, terrains: [bool; 3]) -> f64 {
             .map(|t| c.movement[t])
             .max()
             .unwrap_or(0);
-        let v = match c.action {
+        let mut v = match c.action {
             Some(CardAction::FreeMove) => 250.0,
             // Don't credit FreeBuy/Draw carryover so they are played promptly.
             Some(_) => 0.0,
@@ -264,6 +378,9 @@ fn hand_carryover_score(player: &Player, terrains: [bool; 3]) -> f64 {
             None if max_useful >= 2 => 50.0 * (max_useful.min(5) as f64),
             None => 0.0,
         };
+        if save_early_gold && c.gold_value() >= 2 {
+            v = v.max(1200.0 * (c.gold_value() as f64));
+        }
         if v > top[0] {
             top[1] = top[0];
             top[0] = v;
@@ -279,11 +396,13 @@ fn is_sprint(game: &GameState, min_opp_dist: i32) -> bool {
     game.graph.dists[my_idx] <= 3 || min_opp_dist <= 4
 }
 
-pub(super) struct DynamicCostScorer;
+pub(super) struct DynamicCostScorer {
+    bias: PersonalityBias,
+}
 
 impl GameScorer for DynamicCostScorer {
     fn compute_dists(&self, game: &GameState) -> Vec<f64> {
-        let costs = TraversalCosts::from_player(game.curr_player());
+        let costs = TraversalCosts::from_player(game.curr_player(), &self.bias);
         game.graph.distances_to_finish_with_barriers(
             &game.map,
             0,
@@ -297,7 +416,7 @@ impl GameScorer for DynamicCostScorer {
         &self,
         game: &GameState,
         dists: &[f64],
-        terrains: [bool; 3],
+        ctx: &SearchContext,
         sprint: bool,
     ) -> f64 {
         let me = game.curr_player();
@@ -305,15 +424,91 @@ impl GameScorer for DynamicCostScorer {
             return 100_000.0 + (me.broken_barriers.len() as f64) * 1000.0;
         }
         let my_idx = game.map.node_idx(me.position).unwrap();
-        let hoard_mult = if sprint { 0.1 } else { 1.0 };
+        let hoard_mult = if sprint { 0.1 } else { self.bias.hoard_scale };
 
         let tokens_val: f64 =
             me.tokens.iter().map(|&t| token_score(t)).sum::<f64>() * hoard_mult;
-        let hand_val = hand_carryover_score(me, terrains) * hoard_mult;
+        let save_early_gold =
+            self.bias.hold_early_gold && !sprint && game.round_idx < 5;
+        let hand_val = hand_carryover_score(me, ctx.terrains, save_early_gold)
+            * hoard_mult;
+
+        let mut extra = 0.0;
+
+        // Blocker: bonus for occupying choke points directly ahead of opponents.
+        if self.bias.block_scale > 0.0 && !sprint {
+            extra += ctx.block_scores[my_idx] * self.bias.block_scale;
+        }
+
+        // Spelunker: bonus for positioning adjacent to unvisited caves.
+        if self.bias.cave_scale > 0.0 && !sprint {
+            extra += ctx.cave_scores[my_idx] * self.bias.cave_scale;
+        }
+
+        // Racer: rush raw hex distance and resist early shopping in rounds 0..5.
+        if self.bias.early_hex_rush > 0.0 && game.round_idx < 5 {
+            let rush_mult = (5 - game.round_idx) as f64 / 5.0;
+            extra += (game.graph.dists[my_idx] as f64)
+                * -self.bias.early_hex_rush
+                * rush_mult;
+        }
+        if self.bias.early_buy_penalty > 0.0 && game.round_idx < 5 {
+            let rush_mult = (5 - game.round_idx) as f64 / 5.0;
+            let bought_now =
+                me.discard.len().saturating_sub(ctx.initial_discard_len);
+            extra -=
+                (bought_now as f64) * self.bias.early_buy_penalty * rush_mult;
+        }
+
+        // Trasher: reward trimming starter cards and shrinking deck toward 4.
+        if self.bias.slim_deck_scale > 0.0 && !sprint {
+            let excess = me.num_cards().saturating_sub(4) as f64;
+            let starters = me
+                .cards_iter()
+                .filter(|c| {
+                    c.action.is_none() && c.movement.iter().sum::<u8>() == 1
+                })
+                .count() as f64;
+            extra -=
+                (excess * 450.0 + starters * 750.0) * self.bias.slim_deck_scale;
+        }
+
+        // Banker: reward early gold & powerhouse cards in rounds 0..=5.
+        if self.bias.early_gold_scale > 0.0 && !sprint && game.round_idx < 6 {
+            let horizon = (6 - game.round_idx) as f64 / 6.0;
+            let gold_power: f64 = me
+                .cards_iter()
+                .filter(|c| c.movement[1] >= 2)
+                .map(|c| {
+                    let w = if c.single_use { 0.7 } else { 1.0 };
+                    w * (c.movement[1] as f64)
+                })
+                .sum();
+            let big_cards: f64 = me
+                .cards_iter()
+                .filter(|c| {
+                    c.movement.iter().sum::<u8>() >= 4
+                        || matches!(
+                            c.action,
+                            Some(
+                                CardAction::FreeMove
+                                    | CardAction::FreeBuy
+                                    | CardAction::Draw(2)
+                            )
+                        )
+                })
+                .count() as f64;
+            extra += horizon
+                * (gold_power.ln_1p() * 5500.0 + big_cards * 4500.0)
+                * self.bias.early_gold_scale;
+        }
+
+        let dist_w = self.bias.effective_dist_weight(game.round_idx);
         tokens_val
             + hand_val
-            + (me.broken_barriers.len() as f64) * 100.0
-            + dists[my_idx] * -1000.0
+            + extra
+            + (me.broken_barriers.len() as f64) * self.bias.barrier_bonus
+            + dists[my_idx] * -1000.0 * dist_w
     }
 
     fn needs_dist_update(
@@ -328,6 +523,112 @@ impl GameScorer for DynamicCostScorer {
             || prev_num_cards != next_num_cards
             || prev_barriers != next_barriers
     }
+
+    fn hold_early_gold(&self) -> bool {
+        self.bias.hold_early_gold
+    }
+
+    fn uses_block_scores(&self) -> bool {
+        self.bias.block_scale > 0.0
+    }
+
+    fn uses_cave_scores(&self) -> bool {
+        self.bias.cave_scale > 0.0
+    }
+}
+
+/// Precompute per-hex blocking bonuses based on opponents' choke points.
+fn compute_block_scores(game: &GameState) -> Vec<f64> {
+    let n = game.map.num_nodes();
+    let mut scores = vec![0.0f64; n];
+    let my_idx = game.map.node_idx(game.curr_player().position).unwrap();
+    let my_dist = game.graph.dists[my_idx];
+
+    for (i, opp) in game.players.iter().enumerate() {
+        if i == game.curr_player_idx {
+            continue;
+        }
+        let Some(opp_idx) = game.map.node_idx(opp.position) else {
+            continue;
+        };
+        let opp_dist = game.graph.dists[opp_idx];
+        // Only focus on opponents close enough to interfere with.
+        if opp_dist == 0 || opp_dist > my_dist + 6 || opp_dist + 4 < my_dist {
+            continue;
+        }
+        let share_mult = if opp.token_index(BonusToken::ShareHex).is_some() {
+            0.4
+        } else {
+            1.0
+        };
+        // Step 1: opponent's immediate forward neighbors.
+        let forward1: Vec<usize> = game
+            .graph
+            .neighbor_indices(opp_idx)
+            .filter_map(|(u, _)| {
+                let node = game.map.node_at_idx(u)?;
+                (node.is_passable() && game.graph.dists[u] < opp_dist)
+                    .then_some(u)
+            })
+            .collect();
+        let step1_bonus = match forward1.len() {
+            1 => 2800.0,
+            2 => 1500.0,
+            _ => 700.0,
+        };
+        for &u in &forward1 {
+            scores[u] += step1_bonus * share_mult;
+        }
+
+        // Step 2: bottlenecks 2 steps ahead of the opponent.
+        let mut forward2: Vec<usize> = Vec::new();
+        for &u in &forward1 {
+            let ud = game.graph.dists[u];
+            for (v, _) in game.graph.neighbor_indices(u) {
+                if let Some(node) = game.map.node_at_idx(v)
+                    && node.is_passable()
+                    && game.graph.dists[v] < ud
+                    && !forward2.contains(&v)
+                {
+                    forward2.push(v);
+                }
+            }
+        }
+        let step2_bonus = match forward2.len() {
+            1 => 1800.0,
+            2 => 800.0,
+            _ => 0.0,
+        };
+        if step2_bonus > 0.0 {
+            for &v in &forward2 {
+                scores[v] += step2_bonus * share_mult;
+            }
+        }
+    }
+    scores
+}
+
+/// Precompute per-hex proximity bonuses for unvisited caves with tokens.
+fn compute_cave_scores(game: &GameState) -> Vec<f64> {
+    let n = game.map.num_nodes();
+    let mut scores = vec![0.0f64; n];
+    for (cave_idx, (pos, node)) in game.map.all_nodes().enumerate() {
+        if node.terrain != Terrain::Cave || !game.can_visit_cave(pos) {
+            continue;
+        }
+        for (nbr1, _) in game.graph.neighbor_indices(cave_idx) {
+            if game.map.node_at_idx(nbr1).is_some_and(Node::is_passable) {
+                scores[nbr1] = scores[nbr1].max(1100.0);
+                for (nbr2, _) in game.graph.neighbor_indices(nbr1) {
+                    if game.map.node_at_idx(nbr2).is_some_and(Node::is_passable)
+                    {
+                        scores[nbr2] = scores[nbr2].max(400.0);
+                    }
+                }
+            }
+        }
+    }
+    scores
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -357,18 +658,30 @@ struct SearchContext {
     initial_discard_len: usize,
     terrains: [bool; 3],
     min_opp_dist: i32,
+    block_scores: Vec<f64>,
+    cave_scores: Vec<f64>,
     memo: HashMap<TurnStateKey, (usize, f64)>,
     dists_cache: HashMap<DistsKey, Rc<Vec<f64>>>,
 }
 
 impl SearchContext {
-    fn new(game: &GameState) -> Self {
+    fn new(game: &GameState, scorer: &impl GameScorer) -> Self {
         let me = game.curr_player();
         Self {
             initial_played_len: me.played.len(),
             initial_discard_len: me.discard.len(),
             terrains: remaining_terrains(game),
             min_opp_dist: min_opponent_dist(game),
+            block_scores: if scorer.uses_block_scores() {
+                compute_block_scores(game)
+            } else {
+                Vec::new()
+            },
+            cave_scores: if scorer.uses_cave_scores() {
+                compute_cave_scores(game)
+            } else {
+                Vec::new()
+            },
             memo: HashMap::new(),
             dists_cache: HashMap::new(),
         }
@@ -521,8 +834,7 @@ fn find_best_post_buy_score<S: GameScorer>(
     ctx: &mut SearchContext,
 ) -> f64 {
     let sprint = is_sprint(game, ctx.min_opp_dist);
-    let mut best_score =
-        scorer.score_game_state(game, dists, ctx.terrains, sprint);
+    let mut best_score = scorer.score_game_state(game, dists, ctx, sprint);
     if depth >= MAX_DEPTH {
         return best_score;
     }
@@ -575,11 +887,10 @@ fn choose_best_action(
     }
 
     let dists = scorer.compute_dists(game);
-    let mut ctx = SearchContext::new(game);
+    let mut ctx = SearchContext::new(game, scorer);
     let sprint = is_sprint(game, ctx.min_opp_dist);
-    let mut best_action = end_of_turn_action(game);
-    let mut best_score =
-        scorer.score_game_state(game, &dists, ctx.terrains, sprint);
+    let mut best_action = end_of_turn_action(game, scorer.hold_early_gold());
+    let mut best_score = scorer.score_game_state(game, &dists, &ctx, sprint);
 
     for action in all_actions(game, sprint) {
         let score = evaluate_action(scorer, game, &dists, &action, 1, &mut ctx);
@@ -611,7 +922,7 @@ fn find_best_score<S: GameScorer>(
 ) -> f64 {
     let sprint = is_sprint(game, ctx.min_opp_dist);
     if depth >= MAX_DEPTH || game.map.is_finish(game.curr_player().position) {
-        return scorer.score_game_state(game, dists, ctx.terrains, sprint);
+        return scorer.score_game_state(game, dists, ctx, sprint);
     }
 
     let key = ctx.state_key(game);
@@ -621,8 +932,7 @@ fn find_best_score<S: GameScorer>(
         return prev_score;
     }
 
-    let mut best_score =
-        scorer.score_game_state(game, dists, ctx.terrains, sprint);
+    let mut best_score = scorer.score_game_state(game, dists, ctx, sprint);
     for action in all_actions(game, sprint) {
         let score =
             evaluate_action(scorer, game, dists, &action, depth + 1, ctx);
@@ -714,7 +1024,7 @@ mod tests {
         let mut p = Player::new(AxialCoord { q: 0, r: 0 }, rng);
         p.hand = vec![Card::explorer()];
         let game = GameState::from_parts(map, vec![p], 0);
-        let agent = TurnPlanner::dynamic_cost();
+        let agent = TurnPlanner::dynamic_cost(Personality::Balanced);
         let action = agent.choose_action(&game, rng);
         assert!(
             matches!(action, PlayerAction::Move(_)),
@@ -749,10 +1059,13 @@ mod tests {
         );
         let p = Player::new(AxialCoord { q: 0, r: 0 }, rng);
         let mut game = GameState::from_parts(map, vec![p], 0);
-        let scorer = DynamicCostScorer;
+        let scorer = DynamicCostScorer {
+            bias: PersonalityBias::for_personality(Personality::Balanced),
+        };
+        let ctx = SearchContext::new(&game, &scorer);
         let base_dists = scorer.compute_dists(&game);
         let base_score =
-            scorer.score_game_state(&game, &base_dists, [true; 3], false);
+            scorer.score_game_state(&game, &base_dists, &ctx, false);
 
         // Buying a Draw(2) card strictly improves the score.
         let mut g_draw = game.clone();
@@ -763,7 +1076,7 @@ mod tests {
         });
         let draw_dists = scorer.compute_dists(&g_draw);
         assert!(
-            scorer.score_game_state(&g_draw, &draw_dists, [true; 3], false)
+            scorer.score_game_state(&g_draw, &draw_dists, &ctx, false)
                 > base_score
         );
 
@@ -783,12 +1096,12 @@ mod tests {
         let d3 = scorer.compute_dists(&g_j3);
         let d5 = scorer.compute_dists(&g_j5);
         assert!(
-            scorer.score_game_state(&g_j5, &d5, [true; 3], false)
-                > scorer.score_game_state(&g_j3, &d3, [true; 3], false)
+            scorer.score_game_state(&g_j5, &d5, &ctx, false)
+                > scorer.score_game_state(&g_j3, &d3, &ctx, false)
         );
 
         // Swamp(3) costs strictly more than Swamp(1).
-        let tc = TraversalCosts::from_player(game.curr_player());
+        let tc = TraversalCosts::from_player(game.curr_player(), &scorer.bias);
         assert!(
             tc.cost_for_terrain(Terrain::Swamp, 3)
                 > tc.cost_for_terrain(Terrain::Swamp, 1)
@@ -807,7 +1120,8 @@ mod tests {
 
         // Already on finish hex -> immediately returns FinishTurn.
         game.players[0].position = AxialCoord { q: 3, r: 0 };
-        let action = TurnPlanner::dynamic_cost().choose_action(&game, rng);
+        let action = TurnPlanner::dynamic_cost(Personality::Balanced)
+            .choose_action(&game, rng);
         assert!(matches!(action, PlayerAction::FinishTurn));
     }
 
@@ -833,7 +1147,8 @@ mod tests {
         )]);
 
         // Adjacent visitable cave -> taken immediately at depth 0.
-        let action = TurnPlanner::dynamic_cost().choose_action(&game, rng);
+        let action = TurnPlanner::dynamic_cost(Personality::Balanced)
+            .choose_action(&game, rng);
         match action {
             PlayerAction::Move(mv) => {
                 assert!(mv.cards.is_empty() && mv.tokens.is_empty());
@@ -846,5 +1161,120 @@ mod tests {
         assert!(is_sprint(&game, min_opponent_dist(&game)));
         let acts = all_actions(&game, true);
         assert!(!acts.iter().any(|a| matches!(a, PlayerAction::BuyCard(_))));
+    }
+
+    #[test]
+    fn test_blocker_prefers_chokepoint_ahead_of_opponent() {
+        let rng = &mut rand::rng();
+        // Two symmetric hexes at equal distance from finish:
+        // (1,0) is the ONLY forward exit for opponent at (0,1); (1,-1) is open.
+        //   (1,-1) -- (2,-1) -- (3,-1) -- (4,-1) -- (5,-1, fin)
+        // (0,0)                             /
+        //   (0,1 opp) -- (1,0 choke) -- (2,0) -- (3,0) -- (4,0) -- (5,0, fin)
+        let map = HexMap::from_test_nodes(
+            &[
+                (0, 0, Terrain::Jungle, 1, 0),
+                (0, 1, Terrain::Jungle, 1, 0),
+                (1, -1, Terrain::Jungle, 1, 0),
+                (1, 0, Terrain::Jungle, 1, 0),
+                (2, -1, Terrain::Jungle, 1, 0),
+                (2, 0, Terrain::Jungle, 1, 0),
+                (3, -1, Terrain::Jungle, 1, 0),
+                (3, 0, Terrain::Jungle, 1, 0),
+                (4, -1, Terrain::Jungle, 1, 0),
+                (4, 0, Terrain::Jungle, 1, 0),
+                (5, -1, Terrain::Jungle, 1, 1),
+                (5, 0, Terrain::Jungle, 1, 1),
+            ],
+            1,
+        );
+        // Put opponent at (0, 1) whose only forward neighbor is (1, 0) (East)
+        // or (0, 0) (which is equal/higher dist). Wait: (0,1) NE is (1,0) (dist 4)
+        // and NW is (0,0) (dist 5). So (1,0) is a 1-hex choke point for opp!
+        let mut p0 = Player::new(AxialCoord { q: 0, r: 0 }, rng);
+        p0.hand = vec![Card::explorer()];
+        let p1 = Player::new(AxialCoord { q: 0, r: 1 }, rng);
+        let game = GameState::from_parts(map, vec![p0, p1], 0);
+        let blocker = TurnPlanner::dynamic_cost(Personality::Blocker);
+        match blocker.choose_action(&game, rng) {
+            PlayerAction::Move(mv) => {
+                // East moves (0,0) -> (1,0) (the choke point blocking opp).
+                assert_eq!(mv.path, vec![crate::data::HexDirection::East]);
+            }
+            other => panic!(
+                "Expected Blocker to plug choke point East, got {other:?}"
+            ),
+        }
+    }
+
+    #[test]
+    fn test_spelunker_prefers_cave_adjacent_hex() {
+        let rng = &mut rand::rng();
+        // Symmetric paths: NorthEast (1,-1) is adjacent to Cave(1,-2), East (1,0) is not.
+        let map = HexMap::from_test_nodes(
+            &[
+                (0, 0, Terrain::Jungle, 1, 0),
+                (1, -2, Terrain::Cave, 99, 0),
+                (1, -1, Terrain::Jungle, 1, 0),
+                (1, 0, Terrain::Jungle, 1, 0),
+                (2, -1, Terrain::Jungle, 1, 0),
+                (2, 0, Terrain::Jungle, 1, 0),
+                (3, -1, Terrain::Jungle, 1, 0),
+                (3, 0, Terrain::Jungle, 1, 0),
+                (4, -1, Terrain::Jungle, 1, 0),
+                (4, 0, Terrain::Jungle, 1, 0),
+                (5, -1, Terrain::Jungle, 1, 1),
+                (5, 0, Terrain::Jungle, 1, 1),
+            ],
+            1,
+        );
+        let mut p0 = Player::new(AxialCoord { q: 0, r: 0 }, rng);
+        p0.hand = vec![Card::explorer()];
+        let mut game = GameState::from_parts(map, vec![p0], 0);
+        game.set_cave_bonuses_for_test(vec![(
+            AxialCoord { q: 1, r: -2 },
+            vec![BonusToken::Jungle(1)],
+        )]);
+        let spelunker = TurnPlanner::dynamic_cost(Personality::Spelunker);
+        match spelunker.choose_action(&game, rng) {
+            PlayerAction::Move(mv) => {
+                assert_eq!(mv.path, vec![crate::data::HexDirection::NorthEast]);
+            }
+            other => panic!(
+                "Expected Spelunker to move NorthEast toward cave, got {other:?}"
+            ),
+        }
+    }
+
+    #[test]
+    fn test_banker_holds_early_gold_and_trasher_prefers_village() {
+        let rng = &mut rand::rng();
+        // Banker holds starter D1 (Traveler) in round 0 when no move/buy is taken.
+        let mut game = GameState::new(2, "easy1", rng).unwrap();
+        game.players[0].hand = vec![Card::traveler()];
+        game.players[0].can_buy = false;
+        assert!(matches!(
+            end_of_turn_action(&game, true),
+            PlayerAction::FinishTurn
+        ));
+        assert!(matches!(
+            end_of_turn_action(&game, false),
+            PlayerAction::Discard(_)
+        ));
+
+        // Trasher scores a Village path lower cost than Balanced does.
+        let bal = DynamicCostScorer {
+            bias: PersonalityBias::for_personality(Personality::Balanced),
+        };
+        let trash = DynamicCostScorer {
+            bias: PersonalityBias::for_personality(Personality::Trasher),
+        };
+        let tc_bal = TraversalCosts::from_player(game.curr_player(), &bal.bias);
+        let tc_trash =
+            TraversalCosts::from_player(game.curr_player(), &trash.bias);
+        assert!(
+            tc_trash.cost_for_terrain(Terrain::Village, 1)
+                < tc_bal.cost_for_terrain(Terrain::Village, 1)
+        );
     }
 }

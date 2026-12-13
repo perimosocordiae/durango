@@ -97,7 +97,7 @@ impl Agent for GreedyAgent {
         }
 
         // End turn, keeping up to 2 strong cards for next turn.
-        end_of_turn_action(game)
+        end_of_turn_action(game, false)
     }
 }
 

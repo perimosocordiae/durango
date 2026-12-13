@@ -394,7 +394,10 @@ pub(super) fn min_opponent_dist(game: &GameState) -> i32 {
         .unwrap_or(i32::MAX)
 }
 
-pub(super) fn end_of_turn_action(game: &GameState) -> PlayerAction {
+pub(super) fn end_of_turn_action(
+    game: &GameState,
+    hold_early_gold: bool,
+) -> PlayerAction {
     let me = game.curr_player();
     if me.hand.is_empty() || game.map.is_finish(me.position) {
         return PlayerAction::FinishTurn;
@@ -403,6 +406,7 @@ pub(super) fn end_of_turn_action(game: &GameState) -> PlayerAction {
     let near_finish =
         game.graph.dists[my_idx] <= 3 || min_opponent_dist(game) <= 3;
     let terrains = remaining_terrains(game);
+    let save_gold = hold_early_gold && !near_finish && game.round_idx < 5;
 
     // Keep up to 2 strong, still-relevant cards for next turn, always drawing
     // at least 2 fresh cards to avoid deadlocking on an unplayable hand.
@@ -421,7 +425,8 @@ pub(super) fn end_of_turn_action(game: &GameState) -> PlayerAction {
         .filter_map(|(i, c)| {
             let useful = c.action.is_some()
                 || useful_max_mv(c) >= 2
-                || (!near_finish && c.gold_value() >= 4);
+                || (!near_finish && c.gold_value() >= 4)
+                || (save_gold && c.gold_value() >= 2);
             useful.then_some(i)
         })
         .collect();
@@ -431,13 +436,17 @@ pub(super) fn end_of_turn_action(game: &GameState) -> PlayerAction {
             let ca = &me.hand[a];
             let cb = &me.hand[b];
             let ka = (
+                save_gold && ca.gold_value() >= 2,
                 ca.action.is_some(),
                 useful_max_mv(ca),
+                ca.gold_value(),
                 ca.movement.iter().sum::<u8>(),
             );
             let kb = (
+                save_gold && cb.gold_value() >= 2,
                 cb.action.is_some(),
                 useful_max_mv(cb),
+                cb.gold_value(),
                 cb.movement.iter().sum::<u8>(),
             );
             kb.cmp(&ka)
@@ -1185,19 +1194,19 @@ mod tests {
         };
         // [W3, J1] -> discard only J1 (index 1), holding W3.
         game.players[0].hand = vec![captain, Card::explorer()];
-        match end_of_turn_action(&game) {
+        match end_of_turn_action(&game, false) {
             PlayerAction::Discard(idxs) => assert_eq!(idxs, vec![1]),
             other => panic!("Expected Discard([1]), got {other:?}"),
         }
         // [W3] -> FinishTurn (hold W3).
         game.players[0].hand = vec![captain];
         assert!(matches!(
-            end_of_turn_action(&game),
+            end_of_turn_action(&game, false),
             PlayerAction::FinishTurn
         ));
         // 4 strong cards -> discard 2 so at least 2 fresh cards are drawn.
         game.players[0].hand = vec![captain, captain, captain, captain];
-        match end_of_turn_action(&game) {
+        match end_of_turn_action(&game, false) {
             PlayerAction::Discard(idxs) => assert_eq!(idxs.len(), 2),
             other => panic!("Expected Discard of 2 cards, got {other:?}"),
         }
@@ -1214,7 +1223,7 @@ mod tests {
         let mut p = Player::new(AxialCoord { q: 0, r: 0 }, rng);
         p.hand = vec![captain];
         let j_game = GameState::from_parts(j_map, vec![p], 0);
-        match end_of_turn_action(&j_game) {
+        match end_of_turn_action(&j_game, false) {
             PlayerAction::Discard(idxs) => assert_eq!(idxs, vec![0]),
             other => panic!("Expected Discard([0]), got {other:?}"),
         }
