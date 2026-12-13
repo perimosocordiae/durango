@@ -5,12 +5,18 @@ use std::rc::Rc;
 use crate::agent::common::*;
 use crate::cards::{Card, CardAction};
 use crate::data::{AxialCoord, Barrier, BonusToken, Node, Terrain};
-use crate::game::{DrawAction, GameState, PlayerAction};
+use crate::game::{DrawAction, GameState, MoveAction, PlayerAction};
 use crate::player::Player;
 
 trait GameScorer {
     fn compute_dists(&self, game: &GameState) -> Vec<f64>;
-    fn score_game_state(&self, game: &GameState, dists: &[f64]) -> f64;
+    fn score_game_state(
+        &self,
+        game: &GameState,
+        dists: &[f64],
+        terrains: [bool; 3],
+        sprint: bool,
+    ) -> f64;
     fn needs_dist_update(
         &self,
         action: &PlayerAction,
@@ -47,6 +53,9 @@ impl<S: GameScorer> Agent for TurnPlanner<S> {
 
 fn base_score(game: &GameState, dists: &[f64]) -> f64 {
     let me = game.curr_player();
+    if game.map.is_finish(me.position) {
+        return 100_000.0 + (me.broken_barriers.len() as f64) * 1000.0;
+    }
     let my_idx = game.map.node_idx(me.position).unwrap();
     (me.tokens.len() as f64) * 10.0
         + (me.broken_barriers.len() as f64) * 100.0
@@ -69,7 +78,13 @@ impl GameScorer for StaticDistanceScorer {
         }
     }
 
-    fn score_game_state(&self, game: &GameState, dists: &[f64]) -> f64 {
+    fn score_game_state(
+        &self,
+        game: &GameState,
+        dists: &[f64],
+        _terrains: [bool; 3],
+        _sprint: bool,
+    ) -> f64 {
         base_score(game, dists) + score_player_cards(game.curr_player())
     }
 
@@ -213,6 +228,57 @@ impl TraversalCosts {
     }
 }
 
+fn token_score(token: BonusToken) -> f64 {
+    match token {
+        BonusToken::Jungle(1) | BonusToken::Water(1) => 400.0,
+        BonusToken::Desert(1) => 550.0,
+        BonusToken::Jungle(2) | BonusToken::Water(2) => 700.0,
+        BonusToken::Desert(2) => 850.0,
+        BonusToken::Jungle(v) | BonusToken::Water(v) => 350.0 * (v as f64),
+        BonusToken::Desert(v) => 425.0 * (v as f64),
+        BonusToken::FreeMove => 900.0,
+        BonusToken::SwapSymbol | BonusToken::DoubleUse => 750.0,
+        BonusToken::DrawCard => 700.0,
+        BonusToken::TrashCard => 550.0,
+        BonusToken::ReplaceHand => 500.0,
+        BonusToken::ShareHex => 300.0,
+    }
+}
+
+fn hand_carryover_score(player: &Player, terrains: [bool; 3]) -> f64 {
+    const MAX_KEEP: usize = 2;
+    let mut top = [0.0f64; MAX_KEEP];
+    for c in &player.hand {
+        let max_useful = (0..3)
+            .filter(|&t| terrains[t])
+            .map(|t| c.movement[t])
+            .max()
+            .unwrap_or(0);
+        let v = match c.action {
+            Some(CardAction::FreeMove) => 250.0,
+            // Don't credit FreeBuy/Draw carryover so they are played promptly.
+            Some(_) => 0.0,
+            None if c.single_use && max_useful >= 3 => {
+                260.0 * (max_useful as f64)
+            }
+            None if max_useful >= 2 => 50.0 * (max_useful.min(5) as f64),
+            None => 0.0,
+        };
+        if v > top[0] {
+            top[1] = top[0];
+            top[0] = v;
+        } else if v > top[1] {
+            top[1] = v;
+        }
+    }
+    top[0] + top[1]
+}
+
+fn is_sprint(game: &GameState, min_opp_dist: i32) -> bool {
+    let my_idx = game.map.node_idx(game.curr_player().position).unwrap();
+    game.graph.dists[my_idx] <= 3 || min_opp_dist <= 4
+}
+
 pub(super) struct DynamicCostScorer;
 
 impl GameScorer for DynamicCostScorer {
@@ -227,12 +293,25 @@ impl GameScorer for DynamicCostScorer {
         )
     }
 
-    fn score_game_state(&self, game: &GameState, dists: &[f64]) -> f64 {
+    fn score_game_state(
+        &self,
+        game: &GameState,
+        dists: &[f64],
+        terrains: [bool; 3],
+        sprint: bool,
+    ) -> f64 {
         let me = game.curr_player();
+        if game.map.is_finish(me.position) {
+            return 100_000.0 + (me.broken_barriers.len() as f64) * 1000.0;
+        }
         let my_idx = game.map.node_idx(me.position).unwrap();
-        // Each bonus token is worth ~0.6 cards; broken barriers already reduce
-        // `dists`, plus a small tie-breaker bonus.
-        (me.tokens.len() as f64) * 600.0
+        let hoard_mult = if sprint { 0.1 } else { 1.0 };
+
+        let tokens_val: f64 =
+            me.tokens.iter().map(|&t| token_score(t)).sum::<f64>() * hoard_mult;
+        let hand_val = hand_carryover_score(me, terrains) * hoard_mult;
+        tokens_val
+            + hand_val
             + (me.broken_barriers.len() as f64) * 100.0
             + dists[my_idx] * -1000.0
     }
@@ -276,6 +355,8 @@ struct DistsKey {
 struct SearchContext {
     initial_played_len: usize,
     initial_discard_len: usize,
+    terrains: [bool; 3],
+    min_opp_dist: i32,
     memo: HashMap<TurnStateKey, (usize, f64)>,
     dists_cache: HashMap<DistsKey, Rc<Vec<f64>>>,
 }
@@ -286,6 +367,8 @@ impl SearchContext {
         Self {
             initial_played_len: me.played.len(),
             initial_discard_len: me.discard.len(),
+            terrains: remaining_terrains(game),
+            min_opp_dist: min_opponent_dist(game),
             memo: HashMap::new(),
             dists_cache: HashMap::new(),
         }
@@ -437,18 +520,22 @@ fn find_best_post_buy_score<S: GameScorer>(
     depth: usize,
     ctx: &mut SearchContext,
 ) -> f64 {
-    let mut best_score = scorer.score_game_state(game, dists);
+    let sprint = is_sprint(game, ctx.min_opp_dist);
+    let mut best_score =
+        scorer.score_game_state(game, dists, ctx.terrains, sprint);
     if depth >= MAX_DEPTH {
         return best_score;
     }
     // After a buy (e.g. FreeBuy), still allow another buy or trash, but skip
     // movement since any Move can canonically happen before BuyCard.
-    for buy in valid_buy_actions(game) {
-        let action = PlayerAction::BuyCard(buy);
-        let score =
-            evaluate_action(scorer, game, dists, &action, depth + 1, ctx);
-        if score > best_score {
-            best_score = score;
+    if !(sprint && game.curr_player().deck_size() >= 4) {
+        for buy in valid_buy_actions(game) {
+            let action = PlayerAction::BuyCard(buy);
+            let score =
+                evaluate_action(scorer, game, dists, &action, depth + 1, ctx);
+            if score > best_score {
+                best_score = score;
+            }
         }
     }
     for i in safe_trash_indices(game.curr_player()) {
@@ -466,8 +553,18 @@ fn choose_best_action(
     scorer: &impl GameScorer,
     game: &GameState,
 ) -> PlayerAction {
-    if game.map.is_finish(game.curr_player().position) {
+    let me = game.curr_player();
+    if game.map.is_finish(me.position) {
         return PlayerAction::FinishTurn;
+    }
+
+    // Visiting an adjacent cave with tokens is completely free; take it right
+    // away so the drawn token can be used on the current turn.
+    let my_idx = game.map.node_idx(me.position).unwrap();
+    for (dir, pos, node) in game.graph.neighbors_of_idx(&game.map, my_idx) {
+        if node.terrain == Terrain::Cave && game.can_visit_cave(pos) {
+            return PlayerAction::Move(MoveAction::cave(dir));
+        }
     }
 
     // Hack: to avoid the possibility of an infinite loop of drawing cards,
@@ -478,11 +575,13 @@ fn choose_best_action(
     }
 
     let dists = scorer.compute_dists(game);
-    let mut best_action = end_of_turn_action(game);
-    let mut best_score = scorer.score_game_state(game, &dists);
-
     let mut ctx = SearchContext::new(game);
-    for action in all_actions(game) {
+    let sprint = is_sprint(game, ctx.min_opp_dist);
+    let mut best_action = end_of_turn_action(game);
+    let mut best_score =
+        scorer.score_game_state(game, &dists, ctx.terrains, sprint);
+
+    for action in all_actions(game, sprint) {
         let score = evaluate_action(scorer, game, &dists, &action, 1, &mut ctx);
         if score > best_score {
             best_score = score;
@@ -510,8 +609,9 @@ fn find_best_score<S: GameScorer>(
     depth: usize,
     ctx: &mut SearchContext,
 ) -> f64 {
+    let sprint = is_sprint(game, ctx.min_opp_dist);
     if depth >= MAX_DEPTH || game.map.is_finish(game.curr_player().position) {
-        return scorer.score_game_state(game, dists);
+        return scorer.score_game_state(game, dists, ctx.terrains, sprint);
     }
 
     let key = ctx.state_key(game);
@@ -521,8 +621,9 @@ fn find_best_score<S: GameScorer>(
         return prev_score;
     }
 
-    let mut best_score = scorer.score_game_state(game, dists);
-    for action in all_actions(game) {
+    let mut best_score =
+        scorer.score_game_state(game, dists, ctx.terrains, sprint);
+    for action in all_actions(game, sprint) {
         let score =
             evaluate_action(scorer, game, dists, &action, depth + 1, ctx);
         if score > best_score {
@@ -534,15 +635,19 @@ fn find_best_score<S: GameScorer>(
 }
 
 // Get all valid actions for the current player, excluding draw-card actions.
-fn all_actions(game: &GameState) -> Vec<PlayerAction> {
+fn all_actions(game: &GameState, sprint: bool) -> Vec<PlayerAction> {
     let mut actions = Vec::new();
-    for cand in all_move_candidates(game, true) {
+    for cand in all_move_candidates(game, true, true) {
         actions.push(PlayerAction::Move(cand.action));
     }
-    for buy in valid_buy_actions(game) {
-        actions.push(PlayerAction::BuyCard(buy));
-    }
     let me = game.curr_player();
+    // Skip futile buys during an endgame sprint when the bought card in discard
+    // won't be drawn before the game ends.
+    if !(sprint && me.deck_size() >= 4) {
+        for buy in valid_buy_actions(game) {
+            actions.push(PlayerAction::BuyCard(buy));
+        }
+    }
     for i in safe_trash_indices(me) {
         actions.push(PlayerAction::Trash(vec![i]));
     }
@@ -646,7 +751,8 @@ mod tests {
         let mut game = GameState::from_parts(map, vec![p], 0);
         let scorer = DynamicCostScorer;
         let base_dists = scorer.compute_dists(&game);
-        let base_score = scorer.score_game_state(&game, &base_dists);
+        let base_score =
+            scorer.score_game_state(&game, &base_dists, [true; 3], false);
 
         // Buying a Draw(2) card strictly improves the score.
         let mut g_draw = game.clone();
@@ -656,7 +762,10 @@ mod tests {
             action: Some(CardAction::Draw(2)),
         });
         let draw_dists = scorer.compute_dists(&g_draw);
-        assert!(scorer.score_game_state(&g_draw, &draw_dists) > base_score);
+        assert!(
+            scorer.score_game_state(&g_draw, &draw_dists, [true; 3], false)
+                > base_score
+        );
 
         // Pioneer (J5) scores strictly higher than Trailblazer (J3) on Jungle.
         let mut g_j3 = game.clone();
@@ -674,8 +783,8 @@ mod tests {
         let d3 = scorer.compute_dists(&g_j3);
         let d5 = scorer.compute_dists(&g_j5);
         assert!(
-            scorer.score_game_state(&g_j5, &d5)
-                > scorer.score_game_state(&g_j3, &d3)
+            scorer.score_game_state(&g_j5, &d5, [true; 3], false)
+                > scorer.score_game_state(&g_j3, &d3, [true; 3], false)
         );
 
         // Swamp(3) costs strictly more than Swamp(1).
@@ -700,5 +809,42 @@ mod tests {
         game.players[0].position = AxialCoord { q: 3, r: 0 };
         let action = TurnPlanner::dynamic_cost().choose_action(&game, rng);
         assert!(matches!(action, PlayerAction::FinishTurn));
+    }
+
+    #[test]
+    fn test_immediate_adjacent_cave_visit_and_sprint_mode() {
+        let rng = &mut rand::rng();
+        let map = HexMap::from_test_nodes(
+            &[
+                (-1, 0, Terrain::Cave, 99, 0),
+                (0, 0, Terrain::Jungle, 1, 0),
+                (1, 0, Terrain::Jungle, 1, 0),
+                (2, 0, Terrain::Jungle, 1, 1),
+            ],
+            1,
+        );
+        let mut p0 = Player::new(AxialCoord { q: 0, r: 0 }, rng);
+        p0.hand = vec![Card::explorer(), Card::traveler()];
+        let p1 = Player::new(AxialCoord { q: 1, r: 0 }, rng);
+        let mut game = GameState::from_parts(map, vec![p0, p1], 0);
+        game.set_cave_bonuses_for_test(vec![(
+            AxialCoord { q: -1, r: 0 },
+            vec![BonusToken::Jungle(2)],
+        )]);
+
+        // Adjacent visitable cave -> taken immediately at depth 0.
+        let action = TurnPlanner::dynamic_cost().choose_action(&game, rng);
+        match action {
+            PlayerAction::Move(mv) => {
+                assert!(mv.cards.is_empty() && mv.tokens.is_empty());
+                assert_eq!(mv.path, vec![crate::data::HexDirection::West]);
+            }
+            other => panic!("Expected immediate cave visit, got {other:?}"),
+        }
+
+        // Opponent at (1,0) is 1 hex from finish -> sprint mode skips buys when deck >= 4.
+        assert!(is_sprint(&game, min_opponent_dist(&game)));
+        let acts = all_actions(&game, true);
+        assert!(!acts.iter().any(|a| matches!(a, PlayerAction::BuyCard(_))));
     }
 }

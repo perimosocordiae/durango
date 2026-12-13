@@ -36,6 +36,7 @@ pub(super) fn safe_trash_indices(me: &Player) -> Vec<usize> {
 pub(super) fn all_move_candidates(
     game: &GameState,
     include_caves: bool,
+    all_card_combos: bool,
 ) -> Vec<MoveCandidate> {
     let me = game.curr_player();
     let my_idx = game.map.node_idx(me.position).unwrap();
@@ -58,7 +59,17 @@ pub(super) fn all_move_candidates(
     // Next, consider single-step moves (cave, swamp barrier, swamp, village).
     let from_board = game.map.node_at_idx(my_idx).unwrap().board_idx as usize;
     for (nbr_idx, dir) in game.graph.neighbor_indices(my_idx) {
-        if let Some(cand) = single_step_move_for_node(
+        if all_card_combos {
+            add_single_step_moves_for_node(
+                my_idx,
+                nbr_idx,
+                dir,
+                game,
+                from_board,
+                include_caves,
+                &mut candidates,
+            );
+        } else if let Some(cand) = single_step_move_for_node(
             my_idx,
             nbr_idx,
             dir,
@@ -73,7 +84,7 @@ pub(super) fn all_move_candidates(
 }
 
 pub(super) fn valid_move_actions(game: &GameState) -> Vec<MoveAction> {
-    all_move_candidates(game, true)
+    all_move_candidates(game, true, false)
         .into_iter()
         .map(|cand| cand.action)
         .collect()
@@ -174,21 +185,244 @@ fn lowest_value_cards(hand: &[Card], count: usize) -> Vec<usize> {
     idxs
 }
 
+/// Generate all unique card-index combinations of length `cost` (for cost 1-2)
+/// for Swamp/Village/Swamp-barrier single-step moves, falling back to the
+/// single heuristic choice for cost >= 3.
+fn add_single_step_moves_for_node(
+    my_idx: usize,
+    node_idx: usize,
+    dir: HexDirection,
+    game: &GameState,
+    from_board: usize,
+    include_caves: bool,
+    out: &mut Vec<MoveCandidate>,
+) {
+    let me = game.curr_player();
+    let hand = &me.hand;
+    let Some(node) = game.map.node_at_idx(node_idx) else {
+        return;
+    };
+    if let Some(barrier_idx) =
+        game.barrier_index(from_board, node.board_idx as usize)
+    {
+        let barrier = &game.barriers[barrier_idx];
+        let cost = barrier.cost as usize;
+        if !matches!(barrier.terrain, Terrain::Swamp) || cost > hand.len() {
+            return;
+        }
+        for cards in unique_card_combos(hand, cost, None) {
+            out.push(MoveCandidate {
+                node_idx: my_idx,
+                action: MoveAction::multi_card(cards, dir),
+                num_barriers: 1,
+            });
+        }
+        return;
+    }
+    let Some(pos) = game.map.coord_at_idx(node_idx) else {
+        return;
+    };
+    if include_caves
+        && matches!(node.terrain, Terrain::Cave)
+        && game.can_visit_cave(pos)
+    {
+        out.push(MoveCandidate {
+            node_idx: my_idx,
+            action: MoveAction::cave(dir),
+            num_barriers: 0,
+        });
+        return;
+    }
+    let cost = node.cost as usize;
+    let combos = match node.terrain {
+        Terrain::Swamp => {
+            if hand.len() < cost {
+                return;
+            }
+            unique_card_combos(hand, cost, None)
+        }
+        Terrain::Village => {
+            if hand.len() < cost || me.num_cards() < 4 + cost {
+                return;
+            }
+            unique_card_combos(hand, cost, Some(me.sum_movement()))
+        }
+        _ => return,
+    };
+    let share_idx = if game.is_occupied(pos) {
+        let Some(idx) = me.token_index(BonusToken::ShareHex) else {
+            return;
+        };
+        Some(idx)
+    } else {
+        None
+    };
+    for cards in combos {
+        let mut action = MoveAction::multi_card(cards, dir);
+        if let Some(idx) = share_idx {
+            action.tokens.push(idx);
+        }
+        out.push(MoveCandidate {
+            node_idx,
+            action,
+            num_barriers: 0,
+        });
+    }
+}
+
+/// Generate unique card combinations of length `cost`. When `village_sums` is
+/// `Some(sums)`, restricts to starter cards whose combined removal keeps all
+/// movement sums > 0.
+fn unique_card_combos(
+    hand: &[Card],
+    cost: usize,
+    village_sums: Option<[u8; 3]>,
+) -> Vec<Vec<usize>> {
+    let eligible: Vec<usize> = match village_sums {
+        None => (0..hand.len()).collect(),
+        Some(sums) => hand
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| {
+                (c.movement.iter().sum::<u8>() == 1
+                    && can_safely_trash_card(c, sums))
+                .then_some(i)
+            })
+            .collect(),
+    };
+    if eligible.len() < cost {
+        return Vec::new();
+    }
+    match cost {
+        1 => {
+            let mut seen: Vec<Card> = Vec::new();
+            let mut out = Vec::new();
+            for i in eligible {
+                if !seen.contains(&hand[i]) {
+                    seen.push(hand[i]);
+                    out.push(vec![i]);
+                }
+            }
+            out
+        }
+        2 => {
+            let mut seen: Vec<(Card, Card)> = Vec::new();
+            let mut out = Vec::new();
+            for (pos, &i) in eligible.iter().enumerate() {
+                for &j in &eligible[pos + 1..] {
+                    if let Some(sums) = village_sums {
+                        let safe = (0..3).all(|t| {
+                            sums[t] > hand[i].movement[t] + hand[j].movement[t]
+                        });
+                        if !safe {
+                            continue;
+                        }
+                    }
+                    let pair = if hand[i] <= hand[j] {
+                        (hand[i], hand[j])
+                    } else {
+                        (hand[j], hand[i])
+                    };
+                    if !seen.contains(&pair) {
+                        seen.push(pair);
+                        out.push(vec![i, j]);
+                    }
+                }
+            }
+            out
+        }
+        _ => {
+            if let Some(sums) = village_sums {
+                let mut rem = sums;
+                let mut chosen = Vec::new();
+                for i in eligible {
+                    if can_safely_trash_card(&hand[i], rem) {
+                        for t in 0..3 {
+                            rem[t] -= hand[i].movement[t];
+                        }
+                        chosen.push(i);
+                        if chosen.len() == cost {
+                            return vec![chosen];
+                        }
+                    }
+                }
+                Vec::new()
+            } else {
+                vec![lowest_value_cards(hand, cost)]
+            }
+        }
+    }
+}
+
+/// Which movement terrains `[Jungle, Desert, Water]` still appear on boards at
+/// or ahead of the current player (including unbroken barriers).
+pub(super) fn remaining_terrains(game: &GameState) -> [bool; 3] {
+    let my_board = game
+        .map
+        .node_at(game.curr_player().position)
+        .map_or(0, |n| n.board_idx);
+    let mut present = [false; 3];
+    for (_, node) in game.map.all_nodes() {
+        if node.board_idx >= my_board
+            && let Some(t) = node.terrain.move_index()
+        {
+            present[t] = true;
+        }
+    }
+    for bar in &game.barriers {
+        if bar.to_board > my_board as usize
+            && let Some(t) = bar.terrain.move_index()
+        {
+            present[t] = true;
+        }
+    }
+    present
+}
+
+/// Closest opponent's hex distance to the finish (`i32::MAX` if no opponents).
+pub(super) fn min_opponent_dist(game: &GameState) -> i32 {
+    game.players
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i != game.curr_player_idx)
+        .filter_map(|(_, p)| {
+            game.map
+                .node_idx(p.position)
+                .map(|idx| game.graph.dists[idx])
+        })
+        .min()
+        .unwrap_or(i32::MAX)
+}
+
 pub(super) fn end_of_turn_action(game: &GameState) -> PlayerAction {
     let me = game.curr_player();
     if me.hand.is_empty() || game.map.is_finish(me.position) {
         return PlayerAction::FinishTurn;
     }
-    // Keep up to 2 strong cards (movement >= 2 or action cards) for next turn,
-    // always drawing at least 2 fresh cards to avoid deadlocking on an unplayable hand.
+    let my_idx = game.map.node_idx(me.position).unwrap();
+    let near_finish =
+        game.graph.dists[my_idx] <= 3 || min_opponent_dist(game) <= 3;
+    let terrains = remaining_terrains(game);
+
+    // Keep up to 2 strong, still-relevant cards for next turn, always drawing
+    // at least 2 fresh cards to avoid deadlocking on an unplayable hand.
     const MAX_KEEP: usize = 2;
+    let useful_max_mv = |c: &Card| -> u8 {
+        (0..3)
+            .filter(|&t| terrains[t])
+            .map(|t| c.movement[t])
+            .max()
+            .unwrap_or(0)
+    };
     let mut keep_idxs: Vec<usize> = me
         .hand
         .iter()
         .enumerate()
         .filter_map(|(i, c)| {
-            let max_mv = *c.movement.iter().max().unwrap();
-            (max_mv >= 2 || c.action.is_some()).then_some(i)
+            let useful = c.action.is_some()
+                || useful_max_mv(c) >= 2
+                || (!near_finish && c.gold_value() >= 4);
+            useful.then_some(i)
         })
         .collect();
     if keep_idxs.len() > MAX_KEEP {
@@ -198,12 +432,12 @@ pub(super) fn end_of_turn_action(game: &GameState) -> PlayerAction {
             let cb = &me.hand[b];
             let ka = (
                 ca.action.is_some(),
-                *ca.movement.iter().max().unwrap(),
+                useful_max_mv(ca),
                 ca.movement.iter().sum::<u8>(),
             );
             let kb = (
                 cb.action.is_some(),
-                *cb.movement.iter().max().unwrap(),
+                useful_max_mv(cb),
                 cb.movement.iter().sum::<u8>(),
             );
             kb.cmp(&ka)
@@ -967,5 +1201,37 @@ mod tests {
             PlayerAction::Discard(idxs) => assert_eq!(idxs.len(), 2),
             other => panic!("Expected Discard of 2 cards, got {other:?}"),
         }
+
+        // On a Jungle-only map, W3 is irrelevant and should be discarded.
+        let j_map = HexMap::from_test_nodes(
+            &[
+                (0, 0, Terrain::Jungle, 1, 0),
+                (1, 0, Terrain::Jungle, 1, 0),
+                (2, 0, Terrain::Jungle, 1, 1),
+            ],
+            1,
+        );
+        let mut p = Player::new(AxialCoord { q: 0, r: 0 }, rng);
+        p.hand = vec![captain];
+        let j_game = GameState::from_parts(j_map, vec![p], 0);
+        match end_of_turn_action(&j_game) {
+            PlayerAction::Discard(idxs) => assert_eq!(idxs, vec![0]),
+            other => panic!("Expected Discard([0]), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_unique_swamp_card_combos() {
+        let rng = &mut rand::rng();
+        let map = HexMap::from_test_nodes(
+            &[(0, 0, Terrain::Jungle, 1, 0), (1, 0, Terrain::Swamp, 1, 1)],
+            1,
+        );
+        let mut p = Player::new(AxialCoord { q: 0, r: 0 }, rng);
+        p.hand = vec![Card::explorer(), Card::traveler(), Card::traveler()];
+        let game = GameState::from_parts(map, vec![p], 0);
+        let cands = all_move_candidates(&game, false, true);
+        // Should generate 2 distinct Swamp(1) discard choices: Explorer or Traveler.
+        assert_eq!(cands.len(), 2);
     }
 }

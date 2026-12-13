@@ -60,7 +60,7 @@ impl Agent for GreedyAgent {
         // TODO: score moves by some heuristic function instead of just distance
         // to the finish. Account for value of cards used, etc.
         let dists = &game.graph.dists;
-        let best_move = all_move_candidates(game, false)
+        let best_move = all_move_candidates(game, false, false)
             .into_iter()
             .min_by_key(|cand| {
                 dists[cand.node_idx] - (cand.num_barriers * 10) as i32
