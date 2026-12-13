@@ -6,12 +6,7 @@ pub fn load_from_csv<T: for<'de> Deserialize<'de>>(
     let mut rdr = csv::ReaderBuilder::new()
         .flexible(true)
         .from_reader(data.as_bytes());
-    let mut out = Vec::new();
-    for result in rdr.deserialize::<T>() {
-        let record: T = result?;
-        out.push(record);
-    }
-    Ok(out)
+    Ok(rdr.deserialize::<T>().collect::<Result<Vec<_>, _>>()?)
 }
 
 #[derive(
@@ -47,15 +42,7 @@ pub enum HexDirection {
 }
 impl HexDirection {
     pub fn from_index(idx: usize) -> Self {
-        match idx {
-            0 => Self::NorthEast,
-            1 => Self::East,
-            2 => Self::SouthEast,
-            3 => Self::SouthWest,
-            4 => Self::West,
-            5 => Self::NorthWest,
-            _ => panic!("Invalid index"),
-        }
+        ALL_DIRECTIONS[idx]
     }
     pub fn reverse(&self) -> Self {
         match self {

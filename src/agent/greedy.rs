@@ -1,8 +1,8 @@
 use crate::agent::common::*;
-use crate::cards::{Card, CardAction};
-use crate::data::{BonusToken, HexDirection, Terrain};
+use crate::cards::CardAction;
+use crate::data::{BonusToken, Terrain};
 use crate::game::{
-    BuyCardAction, BuyIndex, DrawAction, GameState, MoveAction, PlayerAction,
+    BuyCardAction, DrawAction, GameState, MoveAction, PlayerAction,
 };
 use rand::{Rng, RngCore};
 
@@ -34,18 +34,9 @@ impl Agent for GreedyAgent {
             .hand
             .iter()
             .any(|c| matches!(c.action, Some(CardAction::FreeBuy)))
+            && let Some(buy) = choose_most_expensive_buy(game, rng)
         {
-            let buys = valid_buy_actions(game);
-            if let Some(max_cost) =
-                buys.iter().map(|b| game.buyable_card(&b.index).cost).max()
-            {
-                let mut best_buys: Vec<BuyCardAction> = buys
-                    .into_iter()
-                    .filter(|b| game.buyable_card(&b.index).cost == max_cost)
-                    .collect();
-                let idx = rng.random_range(0..best_buys.len());
-                return PlayerAction::BuyCard(best_buys.swap_remove(idx));
-            }
+            return PlayerAction::BuyCard(buy);
         }
 
         // Trash any starter cards, if we have trashes available, and if it's
@@ -70,13 +61,13 @@ impl Agent for GreedyAgent {
             .graph
             .neighbor_indices(my_idx)
             .filter_map(|(nbr_idx, dir)| {
-                best_move_for_node(
+                single_step_move_for_node(
                     my_idx,
                     nbr_idx,
                     dir,
                     game,
-                    &me.hand,
                     my_board_idx,
+                    false,
                 )
             })
             // Look at all one-card moves.
@@ -113,51 +104,8 @@ impl Agent for GreedyAgent {
         }
 
         // Try to buy the most expensive card possible.
-        let hand_len = me.hand.len();
-        let cash = me.hand.iter().map(|c| c.gold_value()).sum();
-        if me.can_buy
-            && let Some(max_cost) = game
-                .all_buyable_cards()
-                .filter(|c| c.cost <= cash)
-                .map(|c| c.cost)
-                .max()
-        {
-            let double_use =
-                if me.hand.iter().any(|c| c.single_use && c.gold_value() > 1) {
-                    me.tokens
-                        .iter()
-                        .position(|t| matches!(t, BonusToken::DoubleUse))
-                        .map(|i| vec![i])
-                        .unwrap_or_else(Vec::new)
-                } else {
-                    vec![]
-                };
-            let mut buys: Vec<BuyCardAction> = game
-                .shop
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| c.cost == max_cost)
-                .map(|(i, _)| BuyCardAction {
-                    cards: (0..hand_len).collect(),
-                    tokens: double_use.clone(),
-                    index: BuyIndex::Shop(i),
-                })
-                .collect();
-            if game.has_open_shop() {
-                buys.extend(
-                    game.storage
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, c)| c.cost == max_cost)
-                        .map(|(i, _)| BuyCardAction {
-                            cards: (0..hand_len).collect(),
-                            tokens: double_use.clone(),
-                            index: BuyIndex::Storage(i),
-                        }),
-                );
-            }
-            let idx = rng.random_range(0..buys.len());
-            return PlayerAction::BuyCard(buys.swap_remove(idx));
+        if let Some(buy) = choose_most_expensive_buy(game, rng) {
+            return PlayerAction::BuyCard(buy);
         }
 
         // If we can replace our hand with new cards, do so.
@@ -181,108 +129,32 @@ impl Agent for GreedyAgent {
         }
 
         // Nothing else to do, discard all cards.
-        PlayerAction::Discard((0..hand_len).collect())
+        PlayerAction::Discard((0..me.hand.len()).collect())
     }
 }
 
-fn best_move_for_node(
-    my_idx: usize,
-    node_idx: usize,
-    dir: HexDirection,
+fn choose_most_expensive_buy(
     game: &GameState,
-    hand: &[Card],
-    board_idx: usize,
-) -> Option<MoveCandidate> {
-    let node = game.map.node_at_idx(node_idx).unwrap();
-    // Check if we're breaking a barrier first.
-    if let Some(barrier_idx) =
-        game.barrier_index(board_idx, node.board_idx as usize)
-    {
-        let barrier = &game.barriers[barrier_idx];
-        // Only consider swamp barriers, as the other types are handled via
-        // regular card moves.
-        if !matches!(barrier.terrain, Terrain::Swamp) {
-            return None;
-        }
-        if barrier.cost > hand.len() as u8 {
-            return None;
-        }
-        // Pick card indices to discard, ordered by value (keep action cards).
-        let mut to_discard = hand.iter().enumerate().collect::<Vec<_>>();
-        to_discard.sort_unstable_by_key(|(_, card)| {
-            (card.action.is_some(), *card.movement.iter().max().unwrap())
-        });
-        to_discard.truncate(barrier.cost as usize);
-        return Some(MoveCandidate {
-            node_idx: my_idx,
-            action: MoveAction::multi_card(
-                to_discard.into_iter().map(|(i, _)| i).collect(),
-                dir,
-            ),
-            num_barriers: 1,
-        });
-    }
-    let mut card_indices: Vec<usize> = match node.terrain {
-        Terrain::Swamp => {
-            // Pick card indices to discard, ordered by value (keep action cards).
-            let mut tmp = hand.iter().enumerate().collect::<Vec<_>>();
-            tmp.sort_unstable_by_key(|(_, card)| {
-                (card.action.is_some(), *card.movement.iter().max().unwrap())
-            });
-            tmp.into_iter().map(|(i, _)| i).collect()
-        }
-        Terrain::Village => {
-            // Pick card indices to trash, only considering basic movement cards
-            // and never dropping below 4 total cards.
-            let me = game.curr_player();
-            if me.num_cards() < 4 + node.cost as usize {
-                return None;
-            }
-            let sums = me.sum_movement();
-            hand.iter()
-                .enumerate()
-                .filter_map(|(i, card)| {
-                    if card.movement.iter().sum::<u8>() == 1
-                        && can_safely_trash_card(card, sums)
-                    {
-                        Some(i)
-                    } else {
-                        None
-                    }
-                })
-                .collect()
-        }
-        _ => {
-            return None;
-        }
-    };
-    if card_indices.len() < node.cost.into() {
-        return None;
-    }
-    card_indices.truncate(node.cost.into());
-    let mut action = MoveAction::multi_card(card_indices, dir);
-
-    // Check if the destination is occupied.
-    let pos = game.map.coord_at_idx(node_idx).unwrap();
-    if game.is_occupied(pos) {
-        let share_idx = game
-            .curr_player()
-            .tokens
-            .iter()
-            .position(|t| matches!(t, BonusToken::ShareHex))?;
-        action.tokens.push(share_idx);
-    }
-    Some(MoveCandidate {
-        node_idx,
-        action,
-        num_barriers: 0,
-    })
+    rng: &mut dyn RngCore,
+) -> Option<BuyCardAction> {
+    let buys = valid_buy_actions(game);
+    let max_cost = buys
+        .iter()
+        .map(|b| game.buyable_card(&b.index).cost)
+        .max()?;
+    let mut best_buys: Vec<BuyCardAction> = buys
+        .into_iter()
+        .filter(|b| game.buyable_card(&b.index).cost == max_cost)
+        .collect();
+    let idx = rng.random_range(0..best_buys.len());
+    Some(best_buys.swap_remove(idx))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::data::{AxialCoord, HexMap, Node};
+    use crate::cards::Card;
+    use crate::data::{AxialCoord, Barrier, HexDirection, HexMap, Node};
     use crate::player::Player;
 
     #[test]
@@ -309,12 +181,18 @@ mod tests {
             single_use: false,
             action: Some(CardAction::FreeMove),
         };
-        let hand = vec![native, Card::explorer()];
-        let p = Player::new(AxialCoord { q: 0, r: 0 }, rng);
+        let mut p = Player::new(AxialCoord { q: 0, r: 0 }, rng);
+        p.hand = vec![native, Card::explorer()];
         let game = GameState::from_parts(map, vec![p], 0);
-        let cand =
-            best_move_for_node(0, 1, HexDirection::East, &game, &hand, 0)
-                .unwrap();
+        let cand = single_step_move_for_node(
+            0,
+            1,
+            HexDirection::East,
+            &game,
+            0,
+            false,
+        )
+        .unwrap();
         // Should discard Explorer (index 1), not Native (index 0).
         assert_eq!(cand.action.cards, vec![1]);
     }
@@ -347,13 +225,13 @@ mod tests {
         ];
         let game = GameState::from_parts(map, vec![p], 0);
         assert!(
-            best_move_for_node(
+            single_step_move_for_node(
                 0,
                 1,
                 HexDirection::East,
                 &game,
-                &game.curr_player().hand,
                 0,
+                false,
             )
             .is_none()
         );
@@ -361,7 +239,6 @@ mod tests {
 
     #[test]
     fn test_greedy_swamp_barrier_candidate_keeps_current_node_idx() {
-        use crate::data::Barrier;
         let rng = &mut rand::rng();
         let j1 = serde_json::to_string(&Node {
             terrain: Terrain::Jungle,
@@ -389,13 +266,13 @@ mod tests {
             cost: 1,
             edges: vec![],
         });
-        let cand = best_move_for_node(
+        let cand = single_step_move_for_node(
             0,
             1,
             HexDirection::East,
             &game,
-            &game.curr_player().hand,
             0,
+            false,
         )
         .unwrap();
         // Breaking a barrier leaves the player at their current node (idx 0).

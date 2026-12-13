@@ -70,59 +70,118 @@ pub(super) fn valid_move_actions(game: &GameState) -> Vec<MoveAction> {
             .flatten()
             .map(|cand| cand.action),
     );
-    // Next, consider single-step moves (cave, swamp, village).
-    // TODO: refactor this to avoid duplication with greedy.rs impl.
+    // Next, consider single-step moves (cave, swamp barrier, swamp, village).
     let from_board = game.map.node_at_idx(my_idx).unwrap().board_idx as usize;
-    let share_hex_idx = me
-        .tokens
-        .iter()
-        .position(|t| matches!(t, BonusToken::ShareHex));
-    for (dir, pos, node) in game.neighbors_of(me.position) {
-        if let Some(barrier_idx) =
-            game.barrier_index(from_board, node.board_idx as usize)
-        {
-            let barrier = &game.barriers[barrier_idx];
-            // TODO: generate all length-cost combinations of cards.
-            if barrier.terrain == Terrain::Swamp
-                && me.hand.len() >= barrier.cost as usize
-            {
-                valid_moves.push(MoveAction::multi_card(
-                    (0..barrier.cost as usize).collect(),
-                    dir,
-                ));
-            }
-            continue;
+    for (nbr_idx, dir) in game.graph.neighbor_indices(my_idx) {
+        if let Some(cand) = single_step_move_for_node(
+            my_idx, nbr_idx, dir, game, from_board, true,
+        ) {
+            valid_moves.push(cand.action);
         }
-        if matches!(node.terrain, Terrain::Cave) && game.can_visit_cave(pos) {
-            valid_moves.push(MoveAction::cave(dir));
-            continue;
-        }
-        let must_trash = match node.terrain {
-            Terrain::Village => true,
-            Terrain::Swamp => false,
-            _ => continue,
-        };
-        if me.hand.len() < node.cost as usize
-            || (must_trash && me.num_cards() < 4 + node.cost as usize)
-        {
-            continue;
-        }
-        let mut tokens = Vec::new();
-        if game.is_occupied(pos) {
-            if let Some(share_idx) = share_hex_idx {
-                tokens.push(share_idx);
-            } else {
-                continue;
-            }
-        }
-        // TODO: generate all length-cost combinations of cards.
-        valid_moves.push(MoveAction {
-            cards: (0..node.cost as usize).collect(),
-            tokens,
-            path: vec![dir],
-        });
     }
     valid_moves
+}
+
+/// Generate a single-step move for a cave, swamp barrier, swamp, or village
+/// neighbor. Cards to discard/trash are chosen heuristically (lowest value
+/// non-action cards for swamps; safe starter cards for villages).
+pub(super) fn single_step_move_for_node(
+    my_idx: usize,
+    node_idx: usize,
+    dir: HexDirection,
+    game: &GameState,
+    from_board: usize,
+    include_caves: bool,
+) -> Option<MoveCandidate> {
+    let me = game.curr_player();
+    let hand = &me.hand;
+    let node = game.map.node_at_idx(node_idx)?;
+    // Check if we're breaking a barrier first.
+    if let Some(barrier_idx) =
+        game.barrier_index(from_board, node.board_idx as usize)
+    {
+        let barrier = &game.barriers[barrier_idx];
+        // Only consider swamp barriers; movement barriers are handled via BFS.
+        if !matches!(barrier.terrain, Terrain::Swamp)
+            || barrier.cost as usize > hand.len()
+        {
+            return None;
+        }
+        let cards = lowest_value_cards(hand, barrier.cost as usize);
+        return Some(MoveCandidate {
+            node_idx: my_idx,
+            action: MoveAction::multi_card(cards, dir),
+            num_barriers: 1,
+        });
+    }
+    let pos = game.map.coord_at_idx(node_idx)?;
+    if include_caves
+        && matches!(node.terrain, Terrain::Cave)
+        && game.can_visit_cave(pos)
+    {
+        return Some(MoveCandidate {
+            node_idx: my_idx,
+            action: MoveAction::cave(dir),
+            num_barriers: 0,
+        });
+    }
+    let cost = node.cost as usize;
+    let card_indices: Vec<usize> = match node.terrain {
+        Terrain::Swamp => {
+            if hand.len() < cost {
+                return None;
+            }
+            lowest_value_cards(hand, cost)
+        }
+        Terrain::Village => {
+            if hand.len() < cost || me.num_cards() < 4 + cost {
+                return None;
+            }
+            let sums = me.sum_movement();
+            let idxs: Vec<usize> = hand
+                .iter()
+                .enumerate()
+                .filter_map(|(i, card)| {
+                    if card.movement.iter().sum::<u8>() == 1
+                        && can_safely_trash_card(card, sums)
+                    {
+                        Some(i)
+                    } else {
+                        None
+                    }
+                })
+                .take(cost)
+                .collect();
+            if idxs.len() < cost {
+                return None;
+            }
+            idxs
+        }
+        _ => return None,
+    };
+    let mut action = MoveAction::multi_card(card_indices, dir);
+    if game.is_occupied(pos) {
+        let share_idx = me
+            .tokens
+            .iter()
+            .position(|t| matches!(t, BonusToken::ShareHex))?;
+        action.tokens.push(share_idx);
+    }
+    Some(MoveCandidate {
+        node_idx,
+        action,
+        num_barriers: 0,
+    })
+}
+
+fn lowest_value_cards(hand: &[Card], count: usize) -> Vec<usize> {
+    let mut idxs: Vec<usize> = (0..hand.len()).collect();
+    idxs.sort_unstable_by_key(|&i| {
+        let c = &hand[i];
+        (c.action.is_some(), *c.movement.iter().max().unwrap())
+    });
+    idxs.truncate(count);
+    idxs
 }
 
 pub(super) fn valid_buy_actions(game: &GameState) -> Vec<BuyCardAction> {

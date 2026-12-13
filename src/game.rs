@@ -304,21 +304,24 @@ impl GameState {
             .collect()
     }
 
-    /// Process the specified `action` for the current player.
-    pub fn process_action(
+    /// Process deterministic actions that do not require an RNG.
+    pub(crate) fn process_deterministic_action(
         &mut self,
         action: &PlayerAction,
-        rng: &mut dyn rand::RngCore,
     ) -> Result<ActionOutcome, String> {
-        let mut outcome = ActionOutcome::Ok;
         match action {
-            PlayerAction::BuyCard(buy) => self.handle_buy(buy)?,
+            PlayerAction::BuyCard(buy) => {
+                self.handle_buy(buy)?;
+                Ok(ActionOutcome::Ok)
+            }
             PlayerAction::Move(mv) => {
                 let positions = self.handle_move(mv)?;
-                outcome = ActionOutcome::Moved(positions);
+                Ok(ActionOutcome::Moved(positions))
             }
-            PlayerAction::Draw(draw) => self.handle_draw(draw, rng)?,
-            PlayerAction::Trash(trash) => self.handle_trash(trash)?,
+            PlayerAction::Trash(trash) => {
+                self.handle_trash(trash)?;
+                Ok(ActionOutcome::Ok)
+            }
             PlayerAction::Discard(cards) => {
                 validate_unique_indices(
                     cards,
@@ -326,6 +329,24 @@ impl GameState {
                     "card",
                 )?;
                 self.players[self.curr_player_idx].discard_cards(cards);
+                Ok(ActionOutcome::Ok)
+            }
+            PlayerAction::Draw(_) | PlayerAction::FinishTurn => {
+                Err("Action requires RNG".into())
+            }
+        }
+    }
+
+    /// Process the specified `action` for the current player.
+    pub fn process_action(
+        &mut self,
+        action: &PlayerAction,
+        rng: &mut dyn rand::RngCore,
+    ) -> Result<ActionOutcome, String> {
+        match action {
+            PlayerAction::Draw(draw) => {
+                self.handle_draw(draw, rng)?;
+                Ok(ActionOutcome::Ok)
             }
             PlayerAction::FinishTurn => {
                 self.players[self.curr_player_idx].finish_turn(rng);
@@ -337,9 +358,10 @@ impl GameState {
                         return Ok(ActionOutcome::GameOver);
                     }
                 }
+                Ok(ActionOutcome::Ok)
             }
+            _ => self.process_deterministic_action(action),
         }
-        Ok(outcome)
     }
 
     pub fn has_open_shop(&self) -> bool {
@@ -960,10 +982,9 @@ impl GameState {
         if from_board >= to_board {
             return None;
         }
-        self.barriers.iter().position(|b| {
-            (b.from_board == from_board && b.to_board == to_board)
-                || (b.from_board == to_board && b.to_board == from_board)
-        })
+        self.barriers
+            .iter()
+            .position(|b| b.from_board == from_board && b.to_board == to_board)
     }
 }
 
