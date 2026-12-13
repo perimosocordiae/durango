@@ -15,6 +15,9 @@ impl Agent for GreedyAgent {
         rng: &mut dyn RngCore,
     ) -> PlayerAction {
         let me = game.curr_player();
+        if game.map.is_finish(me.position) {
+            return PlayerAction::FinishTurn;
+        }
         let my_idx = game.map.node_idx(me.position).unwrap();
 
         // Check if we can enter a cave.
@@ -68,14 +71,13 @@ impl Agent for GreedyAgent {
             return PlayerAction::Move(best_move.unwrap().action);
         }
 
-        // TODO: allow buying with token, even if we have no cards.
-        if me.hand.is_empty() {
-            return PlayerAction::FinishTurn;
-        }
-
-        // Try to buy the most expensive card possible.
+        // Try to buy the most expensive card possible (including with Desert tokens).
         if let Some(buy) = choose_most_expensive_buy(game, rng) {
             return PlayerAction::BuyCard(buy);
+        }
+
+        if me.hand.is_empty() {
+            return PlayerAction::FinishTurn;
         }
 
         // If we can replace our hand with new cards, do so.
@@ -94,8 +96,8 @@ impl Agent for GreedyAgent {
             return PlayerAction::Move(cand.action);
         }
 
-        // Nothing else to do, discard all cards.
-        PlayerAction::Discard((0..me.hand.len()).collect())
+        // End turn, keeping up to 2 strong cards for next turn.
+        end_of_turn_action(game)
     }
 }
 

@@ -1,4 +1,6 @@
-use crate::data::{ALL_DIRECTIONS, AxialCoord, HexDirection, HexMap, Node};
+use crate::data::{
+    ALL_DIRECTIONS, AxialCoord, Barrier, HexDirection, HexMap, Node,
+};
 use std::collections::{BinaryHeap, VecDeque};
 
 #[derive(Default, Clone)]
@@ -80,6 +82,29 @@ impl HexGraph {
             &self.adj,
             start_board_idx,
             map.finish_idx,
+            &[],
+            cost_fn,
+        )
+    }
+    /// Get customized distances to the finish, including unbroken barrier costs.
+    pub(crate) fn distances_to_finish_with_barriers(
+        &self,
+        map: &HexMap,
+        start_board_idx: u8,
+        barriers: &[Barrier],
+        cost_fn: impl Fn(&Node) -> f64,
+        barrier_cost_fn: impl Fn(&Barrier) -> f64,
+    ) -> Vec<f64> {
+        let barrier_costs: Vec<(u8, u8, f64)> = barriers
+            .iter()
+            .map(|b| (b.from_board as u8, b.to_board as u8, barrier_cost_fn(b)))
+            .collect();
+        custom_distances(
+            map,
+            &self.adj,
+            start_board_idx,
+            map.finish_idx,
+            &barrier_costs,
             cost_fn,
         )
     }
@@ -140,6 +165,7 @@ fn custom_distances(
     adj: &[[usize; 6]],
     start_board_idx: u8,
     finish_board_idx: u8,
+    barrier_costs: &[(u8, u8, f64)],
     cost_fn: impl Fn(&Node) -> f64,
 ) -> Vec<f64> {
     // Min-heap element.
@@ -177,19 +203,34 @@ fn custom_distances(
             continue;
         }
         let node = map.node_at_idx(idx).unwrap();
-        let next_cost = cost + cost_fn(node);
+        let base_next_cost = cost + cost_fn(node);
         for &nbr_idx in &adj[idx] {
             if let Some(d) = dists.get(nbr_idx)
-                && next_cost < *d
+                && base_next_cost < *d
                 && let Some(next_node) = map.node_at_idx(nbr_idx)
                 && next_node.is_passable()
                 && next_node.board_idx >= start_board_idx
             {
-                dists[nbr_idx] = next_cost;
-                queue.push(MinElem {
-                    cost: next_cost,
-                    idx: nbr_idx,
-                });
+                let mut next_cost = base_next_cost;
+                if !barrier_costs.is_empty()
+                    && next_node.board_idx < node.board_idx
+                {
+                    for &(from_b, to_b, b_cost) in barrier_costs {
+                        if from_b == next_node.board_idx
+                            && to_b == node.board_idx
+                        {
+                            next_cost += b_cost;
+                            break;
+                        }
+                    }
+                }
+                if next_cost < *d {
+                    dists[nbr_idx] = next_cost;
+                    queue.push(MinElem {
+                        cost: next_cost,
+                        idx: nbr_idx,
+                    });
+                }
             }
         }
     }

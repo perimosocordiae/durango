@@ -174,10 +174,55 @@ fn lowest_value_cards(hand: &[Card], count: usize) -> Vec<usize> {
     idxs
 }
 
+pub(super) fn end_of_turn_action(game: &GameState) -> PlayerAction {
+    let me = game.curr_player();
+    if me.hand.is_empty() || game.map.is_finish(me.position) {
+        return PlayerAction::FinishTurn;
+    }
+    // Keep up to 2 strong cards (movement >= 2 or action cards) for next turn,
+    // always drawing at least 2 fresh cards to avoid deadlocking on an unplayable hand.
+    const MAX_KEEP: usize = 2;
+    let mut keep_idxs: Vec<usize> = me
+        .hand
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| {
+            let max_mv = *c.movement.iter().max().unwrap();
+            (max_mv >= 2 || c.action.is_some()).then_some(i)
+        })
+        .collect();
+    if keep_idxs.len() > MAX_KEEP {
+        // Keep the highest-value cards.
+        keep_idxs.sort_unstable_by(|&a, &b| {
+            let ca = &me.hand[a];
+            let cb = &me.hand[b];
+            let ka = (
+                ca.action.is_some(),
+                *ca.movement.iter().max().unwrap(),
+                ca.movement.iter().sum::<u8>(),
+            );
+            let kb = (
+                cb.action.is_some(),
+                *cb.movement.iter().max().unwrap(),
+                cb.movement.iter().sum::<u8>(),
+            );
+            kb.cmp(&ka)
+        });
+        keep_idxs.truncate(MAX_KEEP);
+    }
+    let to_discard: Vec<usize> = (0..me.hand.len())
+        .filter(|i| !keep_idxs.contains(i))
+        .collect();
+    if to_discard.is_empty() {
+        PlayerAction::FinishTurn
+    } else {
+        PlayerAction::Discard(to_discard)
+    }
+}
+
 pub(super) fn valid_buy_actions(game: &GameState) -> Vec<BuyCardAction> {
     let me = game.curr_player();
-    let double_use: Vec<usize> =
-        me.token_index(BonusToken::DoubleUse).into_iter().collect();
+    let double_use_idx = me.token_index(BonusToken::DoubleUse);
 
     // Check for FreeBuy cards first.
     if let Some(i) = me
@@ -185,36 +230,175 @@ pub(super) fn valid_buy_actions(game: &GameState) -> Vec<BuyCardAction> {
         .iter()
         .position(|c| matches!(c.action, Some(CardAction::FreeBuy)))
     {
+        let tokens: Vec<usize> = double_use_idx.into_iter().collect();
         return game
             .buyable_cards(true)
             .map(|(index, _)| BuyCardAction {
                 cards: vec![i],
-                tokens: double_use.clone(),
+                tokens: tokens.clone(),
                 index,
             })
             .collect();
     }
 
-    // Otherwise, buy cards normally.
+    // Otherwise, buy cards normally using a minimal-cost subset of hand cards
+    // and Desert bonus tokens.
     if !me.can_buy {
         return Vec::new();
     }
-    let hand_size = me.hand.len();
-    let cash: u8 = me.hand.iter().map(|c| c.gold_value()).sum();
-    // Only use DoubleUse if paying with a single-use gold card.
-    let tokens = if me.hand.iter().any(|c| c.single_use && c.gold_value() > 1) {
-        double_use
-    } else {
-        Vec::new()
-    };
+    let desert_tokens: Vec<(usize, u8)> = me
+        .tokens
+        .iter()
+        .enumerate()
+        .filter_map(|(i, t)| match *t {
+            BonusToken::Desert(v) => Some((i, v * 2)),
+            _ => None,
+        })
+        .collect();
+    let max_cash: u8 = me
+        .hand
+        .iter()
+        .map(|c| c.gold_value())
+        .chain(desert_tokens.iter().map(|&(_, g)| g))
+        .sum();
     game.buyable_cards(game.has_open_shop())
-        .filter(|(_, c)| c.cost <= cash)
-        .map(|(index, _)| BuyCardAction {
-            cards: (0..hand_size).collect(),
-            tokens: tokens.clone(),
-            index,
+        .filter(|(_, c)| c.cost <= max_cash)
+        .filter_map(|(index, c)| {
+            let (cards, tokens) = best_buy_payment(
+                &me.hand,
+                &desert_tokens,
+                double_use_idx,
+                c.cost,
+            )?;
+            Some(BuyCardAction {
+                cards,
+                tokens,
+                index,
+            })
         })
         .collect()
+}
+
+/// Find a minimal-opportunity-cost payment (hand card indices, token indices)
+/// totaling at least `cost` half-gold.
+fn best_buy_payment(
+    hand: &[Card],
+    desert_tokens: &[(usize, u8)],
+    double_use_idx: Option<usize>,
+    cost: u8,
+) -> Option<(Vec<usize>, Vec<usize>)> {
+    #[derive(Clone, Copy)]
+    struct PayItem {
+        is_card: bool,
+        idx: usize,
+        gold: u8,
+        single_use_gold: bool,
+        opp_cost: u16,
+    }
+
+    let mut items: Vec<PayItem> =
+        Vec::with_capacity(hand.len() + desert_tokens.len());
+    for (i, c) in hand.iter().enumerate() {
+        let gold = c.gold_value();
+        let opp_cost = (c.movement[0] + c.movement[2]) as u16
+            + if c.action.is_some() { 6 } else { 0 };
+        items.push(PayItem {
+            is_card: true,
+            idx: i,
+            gold,
+            single_use_gold: c.single_use && gold > 1,
+            opp_cost,
+        });
+    }
+    for &(tok_idx, gold) in desert_tokens {
+        items.push(PayItem {
+            is_card: false,
+            idx: tok_idx,
+            gold,
+            single_use_gold: false,
+            opp_cost: 1 + (gold / 2) as u16,
+        });
+    }
+
+    let n = items.len();
+    if n == 0 {
+        return None;
+    }
+
+    let selected: Vec<PayItem> = if n <= 10 {
+        type PaymentKey = (usize, usize, u16, u8, usize);
+        let has_double_use = usize::from(double_use_idx.is_some());
+        let mut best: Option<(PaymentKey, u32)> = None;
+        for mask in 1u32..(1u32 << n) {
+            let mut gold = 0u16;
+            let mut single_use = 0usize;
+            let mut opp_cost = 0u16;
+            let mut count = 0usize;
+            for (bit, item) in items.iter().enumerate() {
+                if (mask & (1u32 << bit)) != 0 {
+                    gold += item.gold as u16;
+                    if item.single_use_gold {
+                        single_use += 1;
+                    }
+                    opp_cost += item.opp_cost;
+                    count += 1;
+                }
+            }
+            if gold < cost as u16 {
+                continue;
+            }
+            let trashed_su = single_use.saturating_sub(has_double_use);
+            let used_du = usize::from(single_use > 0 && has_double_use > 0);
+            let wasted = (gold - cost as u16).min(u8::MAX as u16) as u8;
+            let key = (trashed_su, used_du, opp_cost, wasted, count);
+            if best.is_none_or(|(best_key, _)| key < best_key) {
+                best = Some((key, mask));
+            }
+        }
+        let (_, mask) = best?;
+        items
+            .iter()
+            .enumerate()
+            .filter_map(|(bit, &item)| {
+                ((mask & (1u32 << bit)) != 0).then_some(item)
+            })
+            .collect()
+    } else {
+        items.sort_unstable_by_key(|it| {
+            (it.single_use_gold, it.opp_cost, std::cmp::Reverse(it.gold))
+        });
+        let mut gold = 0u16;
+        let mut chosen = Vec::new();
+        for it in items {
+            chosen.push(it);
+            gold += it.gold as u16;
+            if gold >= cost as u16 {
+                break;
+            }
+        }
+        if gold < cost as u16 {
+            return None;
+        }
+        chosen
+    };
+
+    let mut cards = Vec::new();
+    let mut tokens = Vec::new();
+    let mut needs_double_use = false;
+    for it in selected {
+        if it.is_card {
+            cards.push(it.idx);
+            if it.single_use_gold {
+                needs_double_use = true;
+            }
+        } else {
+            tokens.push(it.idx);
+        }
+    }
+    if needs_double_use && let Some(du_idx) = double_use_idx {
+        tokens.push(du_idx);
+    }
+    Some((cards, tokens))
 }
 
 pub(super) fn valid_draw_actions(game: &GameState) -> Vec<DrawAction> {
@@ -718,5 +902,70 @@ mod tests {
         // Starter deck has 3 Explorers, 4 Travelers, 1 Sailor (total 8 cards).
         // Trashing an Explorer or Traveler should be allowed!
         assert!(!safe_trash_indices(&p).is_empty());
+    }
+
+    #[test]
+    fn test_minimal_buy_payment_and_desert_tokens() {
+        let rng = &mut rand::rng();
+        let mut game = GameState::new(2, "easy1", rng).unwrap();
+        let captain = Card {
+            movement: [0, 0, 3],
+            single_use: false,
+            action: None,
+        };
+        let chest = Card {
+            movement: [0, 4, 0],
+            single_use: true,
+            action: None,
+        };
+        // Shop(0) is Scout (cost 2). With [D1, W3, Chest(1x)], should only spend D1.
+        game.players[0].hand = vec![Card::traveler(), captain, chest];
+        let buys = valid_buy_actions(&game);
+        let scout_buy = buys
+            .iter()
+            .find(|b| matches!(b.index, crate::game::BuyIndex::Shop(0)))
+            .unwrap();
+        assert_eq!(scout_buy.cards, vec![0]);
+        assert!(scout_buy.tokens.is_empty());
+
+        // With empty hand and a Desert(1) token, can still buy Scout (cost 2).
+        game.players[0].hand = vec![];
+        game.players[0].tokens = vec![BonusToken::Desert(1)];
+        let buys = valid_buy_actions(&game);
+        let token_buy = buys
+            .iter()
+            .find(|b| matches!(b.index, crate::game::BuyIndex::Shop(0)))
+            .unwrap();
+        assert!(token_buy.cards.is_empty());
+        assert_eq!(token_buy.tokens, vec![0]);
+    }
+
+    #[test]
+    fn test_end_of_turn_holds_strong_cards_without_deadlock() {
+        let rng = &mut rand::rng();
+        let mut game = GameState::new(2, "easy1", rng).unwrap();
+        let captain = Card {
+            movement: [0, 0, 3],
+            single_use: false,
+            action: None,
+        };
+        // [W3, J1] -> discard only J1 (index 1), holding W3.
+        game.players[0].hand = vec![captain, Card::explorer()];
+        match end_of_turn_action(&game) {
+            PlayerAction::Discard(idxs) => assert_eq!(idxs, vec![1]),
+            other => panic!("Expected Discard([1]), got {other:?}"),
+        }
+        // [W3] -> FinishTurn (hold W3).
+        game.players[0].hand = vec![captain];
+        assert!(matches!(
+            end_of_turn_action(&game),
+            PlayerAction::FinishTurn
+        ));
+        // 4 strong cards -> discard 2 so at least 2 fresh cards are drawn.
+        game.players[0].hand = vec![captain, captain, captain, captain];
+        match end_of_turn_action(&game) {
+            PlayerAction::Discard(idxs) => assert_eq!(idxs.len(), 2),
+            other => panic!("Expected Discard of 2 cards, got {other:?}"),
+        }
     }
 }
