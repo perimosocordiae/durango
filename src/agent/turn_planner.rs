@@ -360,14 +360,9 @@ fn hand_carryover_score(
     terrains: [bool; 3],
     save_early_gold: bool,
 ) -> f64 {
-    const MAX_KEEP: usize = 2;
-    let mut top = [0.0f64; MAX_KEEP];
+    let mut top = [0.0f64; MAX_KEEP_CARDS];
     for c in &player.hand {
-        let max_useful = (0..3)
-            .filter(|&t| terrains[t])
-            .map(|t| c.movement[t])
-            .max()
-            .unwrap_or(0);
+        let max_useful = useful_max_movement(c, terrains);
         let mut v = match c.action {
             Some(CardAction::FreeMove) => 250.0,
             // Don't credit FreeBuy/Draw carryover so they are played promptly.
@@ -781,7 +776,7 @@ fn evaluate_action<S: GameScorer>(
     let next_barriers = simulated_game.barriers.len();
     let bought_card = matches!(action, PlayerAction::BuyCard(_));
 
-    if scorer.needs_dist_update(
+    let updated_dists = if scorer.needs_dist_update(
         action,
         prev_num_cards,
         next_num_cards,
@@ -789,40 +784,27 @@ fn evaluate_action<S: GameScorer>(
         next_barriers,
     ) {
         let dkey = ctx.dists_key(&simulated_game);
-        let next_dists =
-            Rc::clone(ctx.dists_cache.entry(dkey).or_insert_with(|| {
-                Rc::new(scorer.compute_dists(&simulated_game))
-            }));
-        if bought_card {
-            // Canonical ordering: buying a card adds it to discard, so any
-            // Move actions can happen before BuyCard. Only score (or allow
-            // follow-up BuyCard/Trash) after a buy.
-            find_best_post_buy_score(
-                scorer,
-                &simulated_game,
-                &next_dists,
-                next_depth,
-                ctx,
-            )
-        } else {
-            find_best_score(
-                scorer,
-                &simulated_game,
-                &next_dists,
-                next_depth,
-                ctx,
-            )
-        }
-    } else if bought_card {
+        Some(Rc::clone(ctx.dists_cache.entry(dkey).or_insert_with(
+            || Rc::new(scorer.compute_dists(&simulated_game)),
+        )))
+    } else {
+        None
+    };
+    let next_dists: &[f64] =
+        updated_dists.as_deref().map_or(dists, Vec::as_slice);
+    if bought_card {
+        // Canonical ordering: buying a card adds it to discard, so any Move
+        // actions can happen before BuyCard. Only score (or allow follow-up
+        // BuyCard/Trash) after a buy.
         find_best_post_buy_score(
             scorer,
             &simulated_game,
-            dists,
+            next_dists,
             next_depth,
             ctx,
         )
     } else {
-        find_best_score(scorer, &simulated_game, dists, next_depth, ctx)
+        find_best_score(scorer, &simulated_game, next_dists, next_depth, ctx)
     }
 }
 

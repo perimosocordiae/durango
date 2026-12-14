@@ -140,15 +140,9 @@ mod tests {
         let mut p = Player::new(AxialCoord { q: 0, r: 0 }, rng);
         p.hand = vec![native, Card::explorer()];
         let game = GameState::from_parts(map, vec![p], 0);
-        let cand = single_step_move_for_node(
-            0,
-            1,
-            HexDirection::East,
-            &game,
-            0,
-            false,
-        )
-        .unwrap();
+        let cand =
+            single_step_move_for_node(0, 1, HexDirection::East, &game, false)
+                .unwrap();
         // Should discard Explorer (index 1), not Native (index 0).
         assert_eq!(cand.action.cards, vec![1]);
     }
@@ -172,15 +166,8 @@ mod tests {
         ];
         let game = GameState::from_parts(map, vec![p], 0);
         assert!(
-            single_step_move_for_node(
-                0,
-                1,
-                HexDirection::East,
-                &game,
-                0,
-                false,
-            )
-            .is_none()
+            single_step_move_for_node(0, 1, HexDirection::East, &game, false,)
+                .is_none()
         );
     }
 
@@ -204,15 +191,9 @@ mod tests {
             cost: 1,
             edges: vec![],
         });
-        let cand = single_step_move_for_node(
-            0,
-            1,
-            HexDirection::East,
-            &game,
-            0,
-            false,
-        )
-        .unwrap();
+        let cand =
+            single_step_move_for_node(0, 1, HexDirection::East, &game, false)
+                .unwrap();
         // Breaking a barrier leaves the player at their current node (idx 0).
         assert_eq!(cand.node_idx, 0);
     }

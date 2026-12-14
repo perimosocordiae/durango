@@ -18,6 +18,9 @@ struct Args {
     quiet: bool,
     #[clap(long, default_value_t = 1)]
     repeats: usize,
+    /// Comma-separated AI indices per player:
+    /// 0=Random, 1=Greedy, 2=Static(2), 3=Banker, 4=Trasher, 5=Balanced,
+    /// 6=Blocker, 7=Spelunker, 8=Racer.
     #[clap(long, value_parser, value_delimiter = ',', default_value = "0,1")]
     ai_levels: Vec<usize>,
     #[clap(long)]
