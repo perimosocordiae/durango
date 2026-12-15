@@ -4,7 +4,7 @@ use crate::data::{BonusToken, Terrain};
 use crate::game::{
     BuyCardAction, DrawAction, GameState, MoveAction, PlayerAction,
 };
-use rand::{Rng, RngCore};
+use rand::{Rng, RngExt};
 
 #[derive(Default)]
 pub(super) struct GreedyAgent {}
@@ -12,7 +12,7 @@ impl Agent for GreedyAgent {
     fn choose_action(
         &self,
         game: &GameState,
-        rng: &mut dyn RngCore,
+        rng: &mut dyn Rng,
     ) -> PlayerAction {
         let me = game.curr_player();
         if game.map.is_finish(me.position) {
@@ -103,7 +103,7 @@ impl Agent for GreedyAgent {
 
 fn choose_most_expensive_buy(
     game: &GameState,
-    rng: &mut dyn RngCore,
+    rng: &mut dyn Rng,
 ) -> Option<BuyCardAction> {
     let buys = valid_buy_actions(game);
     let max_cost = buys

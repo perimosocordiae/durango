@@ -1,4 +1,4 @@
-use rand::RngCore;
+use rand::Rng;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -151,7 +151,7 @@ impl<S: GameScorer> Agent for TurnPlanner<S> {
     fn choose_action(
         &self,
         game: &GameState,
-        _rng: &mut dyn RngCore,
+        _rng: &mut dyn Rng,
     ) -> PlayerAction {
         choose_best_action(&self.0, game)
     }

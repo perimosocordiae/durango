@@ -43,10 +43,7 @@ fn rev_sorted(xs: &[usize]) -> Vec<usize> {
 }
 
 impl Player {
-    pub(crate) fn new(
-        position: AxialCoord,
-        rng: &mut dyn rand::RngCore,
-    ) -> Self {
+    pub(crate) fn new(position: AxialCoord, rng: &mut dyn rand::Rng) -> Self {
         let mut deck = vec![
             Card::explorer(),
             Card::explorer(),
@@ -110,7 +107,7 @@ impl Player {
     pub(crate) fn fill_hand(
         &mut self,
         hand_size: usize,
-        rng: &mut dyn rand::RngCore,
+        rng: &mut dyn rand::Rng,
     ) {
         while self.hand.len() < hand_size {
             if self.deck.is_empty() && !self.discard.is_empty() {
@@ -126,13 +123,13 @@ impl Player {
         }
     }
     /// Set aside current hand into played, and draw a new hand.
-    pub(crate) fn replace_hand(&mut self, rng: &mut dyn rand::RngCore) {
+    pub(crate) fn replace_hand(&mut self, rng: &mut dyn rand::Rng) {
         let num_current = self.hand.len();
         self.played.append(&mut self.hand);
         self.fill_hand(num_current, rng);
     }
     /// Clean up after the turn is over.
-    pub(crate) fn finish_turn(&mut self, rng: &mut dyn rand::RngCore) {
+    pub(crate) fn finish_turn(&mut self, rng: &mut dyn rand::Rng) {
         // Discard all played cards.
         self.discard.append(&mut self.played);
         // Refill the hand for the next turn.

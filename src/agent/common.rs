@@ -10,7 +10,7 @@ pub trait Agent {
     fn choose_action(
         &self,
         game: &GameState,
-        rng: &mut dyn rand::RngCore,
+        rng: &mut dyn rand::Rng,
     ) -> PlayerAction;
 }
 

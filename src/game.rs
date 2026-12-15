@@ -111,7 +111,7 @@ impl GameState {
     pub fn new(
         num_players: usize,
         preset: &str,
-        rng: &mut dyn rand::RngCore,
+        rng: &mut dyn rand::Rng,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         if !(2..=4).contains(&num_players) {
             return Err(
@@ -346,7 +346,7 @@ impl GameState {
     pub fn process_action(
         &mut self,
         action: &PlayerAction,
-        rng: &mut dyn rand::RngCore,
+        rng: &mut dyn rand::Rng,
     ) -> Result<ActionOutcome, String> {
         match action {
             PlayerAction::Draw(draw) => {
@@ -840,7 +840,7 @@ impl GameState {
     fn handle_draw(
         &mut self,
         draw: &DrawAction,
-        rng: &mut dyn rand::RngCore,
+        rng: &mut dyn rand::Rng,
     ) -> Result<(), String> {
         let p = self.curr_player_mut();
         let hand_size = p.hand.len();
