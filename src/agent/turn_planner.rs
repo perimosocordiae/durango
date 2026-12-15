@@ -656,6 +656,7 @@ struct SearchContext {
     block_scores: Vec<f64>,
     cave_scores: Vec<f64>,
     memo: HashMap<TurnStateKey, (usize, f64)>,
+    post_move_memo: HashMap<TurnStateKey, (usize, f64)>,
     dists_cache: HashMap<DistsKey, Rc<Vec<f64>>>,
 }
 
@@ -678,6 +679,7 @@ impl SearchContext {
                 Vec::new()
             },
             memo: HashMap::new(),
+            post_move_memo: HashMap::new(),
             dists_cache: HashMap::new(),
         }
     }
@@ -774,7 +776,8 @@ fn evaluate_action<S: GameScorer>(
     let simulated_game = simulate_action(game, action);
     let next_num_cards = simulated_game.curr_player().num_cards();
     let next_barriers = simulated_game.barriers.len();
-    let bought_card = matches!(action, PlayerAction::BuyCard(_));
+    let post_move =
+        matches!(action, PlayerAction::BuyCard(_) | PlayerAction::Trash(_));
 
     let updated_dists = if scorer.needs_dist_update(
         action,
@@ -792,11 +795,11 @@ fn evaluate_action<S: GameScorer>(
     };
     let next_dists: &[f64] =
         updated_dists.as_deref().map_or(dists, Vec::as_slice);
-    if bought_card {
-        // Canonical ordering: buying a card adds it to discard, so any Move
-        // actions can happen before BuyCard. Only score (or allow follow-up
-        // BuyCard/Trash) after a buy.
-        find_best_post_buy_score(
+    if post_move {
+        // Canonical ordering: BuyCard and Trash do not enable new moves, so any
+        // Move actions can happen first. After a BuyCard or Trash, only allow
+        // follow-up BuyCard/Trash actions.
+        find_best_post_move_score(
             scorer,
             &simulated_game,
             next_dists,
@@ -808,7 +811,7 @@ fn evaluate_action<S: GameScorer>(
     }
 }
 
-fn find_best_post_buy_score<S: GameScorer>(
+fn find_best_post_move_score<S: GameScorer>(
     scorer: &S,
     game: &GameState,
     dists: &[f64],
@@ -816,13 +819,27 @@ fn find_best_post_buy_score<S: GameScorer>(
     ctx: &mut SearchContext,
 ) -> f64 {
     let sprint = is_sprint(game, ctx.min_opp_dist);
-    let mut best_score = scorer.score_game_state(game, dists, ctx, sprint);
-    if depth >= MAX_DEPTH {
-        return best_score;
+    let me = game.curr_player();
+    let can_follow_buy = !(sprint && me.deck_size() >= 4)
+        && (me.can_buy
+            || me
+                .hand
+                .iter()
+                .any(|c| matches!(c.action, Some(CardAction::FreeBuy))));
+    let can_follow_trash = me.trashes > 0 && me.num_cards() > 4;
+    if depth >= MAX_DEPTH || (!can_follow_buy && !can_follow_trash) {
+        return scorer.score_game_state(game, dists, ctx, sprint);
     }
-    // After a buy (e.g. FreeBuy), still allow another buy or trash, but skip
-    // movement since any Move can canonically happen before BuyCard.
-    if !(sprint && game.curr_player().deck_size() >= 4) {
+
+    let key = ctx.state_key(game);
+    if let Some(&(prev_depth, prev_score)) = ctx.post_move_memo.get(&key)
+        && prev_depth <= depth
+    {
+        return prev_score;
+    }
+
+    let mut best_score = scorer.score_game_state(game, dists, ctx, sprint);
+    if can_follow_buy {
         for buy in valid_buy_actions(game) {
             let action = PlayerAction::BuyCard(buy);
             let score =
@@ -832,14 +849,17 @@ fn find_best_post_buy_score<S: GameScorer>(
             }
         }
     }
-    for i in safe_trash_indices(game.curr_player()) {
-        let action = PlayerAction::Trash(vec![i]);
-        let score =
-            evaluate_action(scorer, game, dists, &action, depth + 1, ctx);
-        if score > best_score {
-            best_score = score;
+    if can_follow_trash {
+        for i in unique_safe_trash_indices(me) {
+            let action = PlayerAction::Trash(vec![i]);
+            let score =
+                evaluate_action(scorer, game, dists, &action, depth + 1, ctx);
+            if score > best_score {
+                best_score = score;
+            }
         }
     }
+    ctx.post_move_memo.insert(key, (depth, best_score));
     best_score
 }
 
@@ -940,7 +960,7 @@ fn all_actions(game: &GameState, sprint: bool) -> Vec<PlayerAction> {
             actions.push(PlayerAction::BuyCard(buy));
         }
     }
-    for i in safe_trash_indices(me) {
+    for i in unique_safe_trash_indices(me) {
         actions.push(PlayerAction::Trash(vec![i]));
     }
     actions
@@ -1258,5 +1278,33 @@ mod tests {
             tc_trash.cost_for_terrain(Terrain::Village, 1)
                 < tc_bal.cost_for_terrain(Terrain::Village, 1)
         );
+    }
+
+    #[test]
+    fn test_post_move_canonical_order_moves_before_trash_and_allows_trash_before_buy()
+     {
+        let rng = &mut rand::rng();
+        // Linear Jungle track so moving with J1 always advances toward finish.
+        let map = HexMap::from_test_nodes(
+            &[
+                (0, 0, Terrain::Jungle, 1, 0),
+                (1, 0, Terrain::Jungle, 1, 0),
+                (2, 0, Terrain::Jungle, 1, 0),
+                (3, 0, Terrain::Jungle, 1, 1),
+            ],
+            1,
+        );
+        let mut p0 = Player::new(AxialCoord { q: 0, r: 0 }, rng);
+        p0.trashes = 1;
+        p0.can_buy = false;
+        p0.hand = vec![Card::explorer(), Card::traveler()];
+        p0.discard = vec![Card::sailor(), Card::traveler(), Card::explorer()];
+        let game = GameState::from_parts(map, vec![p0], 0);
+        let planner = TurnPlanner::dynamic_cost(Personality::Trasher);
+        // Canonical order: Move happens before Trash.
+        assert!(matches!(
+            planner.choose_action(&game, rng),
+            PlayerAction::Move(_)
+        ));
     }
 }

@@ -33,6 +33,15 @@ pub(super) fn safe_trash_indices(me: &Player) -> Vec<usize> {
         .collect()
 }
 
+/// Like `safe_trash_indices`, but returns at most one index per distinct card
+/// in hand (avoiding duplicate branches when searching single-card trashes).
+pub(super) fn unique_safe_trash_indices(me: &Player) -> Vec<usize> {
+    let mut idxs = safe_trash_indices(me);
+    idxs.sort_unstable_by_key(|&i| (me.hand[i], i));
+    idxs.dedup_by_key(|&mut i| me.hand[i]);
+    idxs
+}
+
 pub(super) fn all_move_candidates(
     game: &GameState,
     include_caves: bool,
@@ -426,38 +435,62 @@ pub(super) fn valid_buy_actions(game: &GameState) -> Vec<BuyCardAction> {
             _ => None,
         })
         .collect();
-    let max_cash: u8 = me
+    let max_cash: u16 = me
         .hand
         .iter()
-        .map(|c| c.gold_value())
-        .chain(desert_tokens.iter().map(|&(_, g)| g))
+        .map(|c| c.gold_value() as u16)
+        .chain(desert_tokens.iter().map(|&(_, g)| g as u16))
         .sum();
-    game.buyable_cards(game.has_open_shop())
-        .filter(|(_, c)| c.cost <= max_cash)
-        .filter_map(|(index, c)| {
-            let (cards, tokens) = best_buy_payment(
-                &me.hand,
-                &desert_tokens,
-                double_use_idx,
-                c.cost,
-            )?;
+    let buyable: Vec<_> = game
+        .buyable_cards(game.has_open_shop())
+        .filter(|(_, c)| (c.cost as u16) <= max_cash)
+        .map(|(index, c)| (index, c.cost))
+        .collect();
+    if buyable.is_empty() {
+        return Vec::new();
+    }
+
+    let mut distinct_costs: Vec<u8> = Vec::new();
+    for &(_, cost) in &buyable {
+        if !distinct_costs.contains(&cost) {
+            distinct_costs.push(cost);
+        }
+    }
+    let payments = best_buy_payments(
+        &me.hand,
+        &desert_tokens,
+        double_use_idx,
+        max_cash,
+        &distinct_costs,
+    );
+    buyable
+        .into_iter()
+        .filter_map(|(index, cost)| {
+            let pay = payments.iter().find(|p| p.cost == cost)?;
             Some(BuyCardAction {
-                cards,
-                tokens,
+                cards: pay.cards.clone(),
+                tokens: pay.tokens.clone(),
                 index,
             })
         })
         .collect()
 }
 
-/// Find a minimal-opportunity-cost payment (hand card indices, token indices)
-/// totaling at least `cost` half-gold.
-fn best_buy_payment(
+struct BuyPayment {
+    cost: u8,
+    cards: Vec<usize>,
+    tokens: Vec<usize>,
+}
+
+/// Find minimal-opportunity-cost payments (hand card indices, token indices)
+/// for each requested half-gold cost in `costs`, scanning subsets at most once.
+fn best_buy_payments(
     hand: &[Card],
     desert_tokens: &[(usize, u8)],
     double_use_idx: Option<usize>,
-    cost: u8,
-) -> Option<(Vec<usize>, Vec<usize>)> {
+    max_cash: u16,
+    costs: &[u8],
+) -> Vec<BuyPayment> {
     #[derive(Clone, Copy)]
     struct PayItem {
         is_card: bool,
@@ -493,83 +526,116 @@ fn best_buy_payment(
 
     let n = items.len();
     if n == 0 {
-        return None;
+        return Vec::new();
     }
 
-    let selected: Vec<PayItem> = if n <= 10 {
-        type PaymentKey = (usize, usize, u16, u8, usize);
-        let has_double_use = usize::from(double_use_idx.is_some());
-        let mut best: Option<(PaymentKey, u32)> = None;
-        for mask in 1u32..(1u32 << n) {
-            let mut gold = 0u16;
-            let mut single_use = 0usize;
-            let mut opp_cost = 0u16;
-            let mut count = 0usize;
-            for (bit, item) in items.iter().enumerate() {
-                if (mask & (1u32 << bit)) != 0 {
-                    gold += item.gold as u16;
-                    if item.single_use_gold {
-                        single_use += 1;
-                    }
-                    opp_cost += item.opp_cost;
-                    count += 1;
+    let build_payment = |cost: u8, selected: &[PayItem]| {
+        let mut cards = Vec::new();
+        let mut tokens = Vec::new();
+        let mut needs_double_use = false;
+        for &it in selected {
+            if it.is_card {
+                cards.push(it.idx);
+                if it.single_use_gold {
+                    needs_double_use = true;
                 }
-            }
-            if gold < cost as u16 {
-                continue;
-            }
-            let trashed_su = single_use.saturating_sub(has_double_use);
-            let used_du = usize::from(single_use > 0 && has_double_use > 0);
-            let wasted = (gold - cost as u16).min(u8::MAX as u16) as u8;
-            let key = (trashed_su, used_du, opp_cost, wasted, count);
-            if best.is_none_or(|(best_key, _)| key < best_key) {
-                best = Some((key, mask));
+            } else {
+                tokens.push(it.idx);
             }
         }
-        let (_, mask) = best?;
-        items
-            .iter()
-            .enumerate()
-            .filter_map(|(bit, &item)| {
-                ((mask & (1u32 << bit)) != 0).then_some(item)
-            })
-            .collect()
+        if needs_double_use && let Some(du_idx) = double_use_idx {
+            tokens.push(du_idx);
+        }
+        BuyPayment {
+            cost,
+            cards,
+            tokens,
+        }
+    };
+
+    let mut out = Vec::with_capacity(costs.len());
+    if n <= 10 {
+        let has_double_use = usize::from(double_use_idx.is_some());
+        // DP over subset bitmasks in O(1) per mask: (gold, single_use, opp_cost).
+        let mut dp = [(0u16, 0u8, 0u16); 1024];
+        // For each exact gold total, store the best (trashed_su, used_du,
+        // opp_cost, count, mask). Within a fixed gold total, wasted = gold - cost
+        // is constant across all subsets, so the best subset for a given gold
+        // total is independent of the target cost.
+        type GoldKey = (usize, usize, u16, u32);
+        let mut best_for_gold: Vec<Option<(GoldKey, u32)>> =
+            vec![None; max_cash as usize + 1];
+
+        for mask in 1u32..(1u32 << n) {
+            let bit = mask.trailing_zeros() as usize;
+            let prev = (mask & (mask - 1)) as usize;
+            let (pg, psu, popp) = dp[prev];
+            let it = items[bit];
+            let gold = pg + it.gold as u16;
+            let single_use = psu + u8::from(it.single_use_gold);
+            let opp_cost = popp + it.opp_cost;
+            dp[mask as usize] = (gold, single_use, opp_cost);
+
+            let su = single_use as usize;
+            let trashed_su = su.saturating_sub(has_double_use);
+            let used_du = usize::from(su > 0 && has_double_use > 0);
+            let key: GoldKey =
+                (trashed_su, used_du, opp_cost, mask.count_ones());
+            let slot = &mut best_for_gold[gold as usize];
+            if slot.is_none_or(|(best_key, _)| key < best_key) {
+                *slot = Some((key, mask));
+            }
+        }
+
+        type PaymentKey = (usize, usize, u16, u8, u32);
+        let mut selected = Vec::with_capacity(n);
+        for &cost in costs {
+            let mut best: Option<(PaymentKey, u32)> = None;
+            for (gold, entry) in
+                best_for_gold.iter().enumerate().skip(cost as usize)
+            {
+                let Some(&((trashed_su, used_du, opp_cost, count), mask)) =
+                    entry.as_ref()
+                else {
+                    continue;
+                };
+                let wasted = (gold - cost as usize).min(u8::MAX as usize) as u8;
+                let key: PaymentKey =
+                    (trashed_su, used_du, opp_cost, wasted, count);
+                if best.is_none_or(|(best_key, _)| key < best_key) {
+                    best = Some((key, mask));
+                }
+            }
+            if let Some((_, mask)) = best {
+                selected.clear();
+                for (bit, &item) in items.iter().enumerate() {
+                    if (mask & (1u32 << bit)) != 0 {
+                        selected.push(item);
+                    }
+                }
+                out.push(build_payment(cost, &selected));
+            }
+        }
     } else {
         items.sort_unstable_by_key(|it| {
             (it.single_use_gold, it.opp_cost, std::cmp::Reverse(it.gold))
         });
-        let mut gold = 0u16;
-        let mut chosen = Vec::new();
-        for it in items {
-            chosen.push(it);
-            gold += it.gold as u16;
+        for &cost in costs {
+            let mut gold = 0u16;
+            let mut end = 0usize;
+            for (idx, it) in items.iter().enumerate() {
+                gold += it.gold as u16;
+                end = idx + 1;
+                if gold >= cost as u16 {
+                    break;
+                }
+            }
             if gold >= cost as u16 {
-                break;
+                out.push(build_payment(cost, &items[..end]));
             }
         }
-        if gold < cost as u16 {
-            return None;
-        }
-        chosen
-    };
-
-    let mut cards = Vec::new();
-    let mut tokens = Vec::new();
-    let mut needs_double_use = false;
-    for it in selected {
-        if it.is_card {
-            cards.push(it.idx);
-            if it.single_use_gold {
-                needs_double_use = true;
-            }
-        } else {
-            tokens.push(it.idx);
-        }
     }
-    if needs_double_use && let Some(du_idx) = double_use_idx {
-        tokens.push(du_idx);
-    }
-    Some((cards, tokens))
+    out
 }
 
 pub(super) fn valid_draw_actions(game: &GameState) -> Vec<DrawAction> {
@@ -1109,6 +1175,42 @@ mod tests {
             .unwrap();
         assert!(token_buy.cards.is_empty());
         assert_eq!(token_buy.tokens, vec![0]);
+
+        // Multi-cost single-pass payment: with [D1, J1, J1, W3], cost 2 uses
+        // [D1] (opp_cost 0), cost 4 uses [D1, J1, J1] (opp_cost 2), not W3 (3).
+        game.players[0].tokens.clear();
+        game.players[0].hand = vec![
+            Card::traveler(),
+            Card::explorer(),
+            Card::explorer(),
+            captain,
+        ];
+        let buys = valid_buy_actions(&game);
+        let cost2 = buys
+            .iter()
+            .find(|b| matches!(b.index, crate::game::BuyIndex::Shop(0)))
+            .unwrap();
+        assert_eq!(cost2.cards, vec![0]);
+        let cost4 = buys
+            .iter()
+            .find(|b| {
+                matches!(b.index, crate::game::BuyIndex::Shop(i) if game.shop[i].cost == 4)
+            })
+            .unwrap();
+        assert_eq!(cost4.cards, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn test_unique_safe_trash_indices_dedups_identical_cards() {
+        let rng = &mut rand::rng();
+        let mut p = Player::new(AxialCoord { q: 0, r: 0 }, rng);
+        p.trashes = 2;
+        p.hand = vec![Card::explorer(), Card::explorer(), Card::traveler()];
+        p.discard = vec![Card::sailor(), Card::traveler()];
+        assert_eq!(safe_trash_indices(&p).len(), 3);
+        let mut uniq = unique_safe_trash_indices(&p);
+        uniq.sort_unstable();
+        assert_eq!(uniq, vec![0, 2]);
     }
 
     #[test]
